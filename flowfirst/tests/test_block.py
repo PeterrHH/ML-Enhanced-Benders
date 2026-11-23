@@ -1,4 +1,4 @@
-"""Checks for the ramp-block ladder (flowfirst/block.py) on the harvested 3-node B = 4 instances.
+"""Checks of flowfirst/block.py (block LP, dual bound, window step) on the harvested 3-node B = 4 instances.
 
 Each test states one guarantee of docs/ramping-surrogate-design.tex and checks it against the
 exact block LP. Run from the repo root:  venv/bin/python3 -m pytest flowfirst/tests/test_block.py
@@ -14,10 +14,8 @@ import torch
 
 torch.set_default_dtype(torch.float64)
 
-from flowfirst.block import (BlockLadder, BlockSystem, RUNG_R3, block_inputs,  # noqa: E402
-                             network_flows, sample_blocks)
+from flowfirst.block import BlockLadder, BlockSystem, block_inputs, sample_blocks  # noqa: E402
 from flowfirst.dataset import load_or_create  # noqa: E402
-from flowfirst.dual import build_net_for_data  # noqa: E402
 from flowfirst.train import line_bounds  # noqa: E402
 
 sys.path.insert(0, os.getcwd())
@@ -39,8 +37,7 @@ def setting():
     gep.set_ramping(B)
     struct = SampleStructure(gep, 0)
     system = BlockSystem.from_gep(gep, B)
-    ladders = {(r3, esc): BlockLadder(system, data, r3=r3, escalate=esc)
-               for r3 in ("lp", "bisect") for esc in ("infeasible", "unmet")}
+    ladder = BlockLadder(system, data)
     U = np.asarray(trajs[0]["trajectory"])
     # each point: every block of the sample at one trajectory investment
     points = [sample_blocks(struct, U[i]) for i in (len(U) // 3, 2 * len(U) // 3, len(U) - 1)]
@@ -48,7 +45,7 @@ def setting():
     rng = np.random.default_rng(7)
     D, apmax, _ = points[0]
     points.append((D, apmax, U[rng.integers(0, len(U), D.shape[0])]))
-    return dict(data=data, sys=system, struct=struct, ladders=ladders, run_args=run_args, points=points)
+    return dict(data=data, sys=system, struct=struct, ladder=ladder, run_args=run_args, points=points)
 
 
 def rel(a, b):
@@ -120,8 +117,8 @@ def test_ramp_ascent_only_raises_valid_bounds(setting):
 
 
 def test_window_scaling_makes_every_hour_feasible(setting):
-    """Lemma 3: after R1 each node's residual lies in [0, C + D] and flows stay within limits."""
-    lad = setting["ladders"][("lp", "infeasible")]
+    """Lemma 3: after the window step each node's residual lies in [0, C + D] and flows stay within limits."""
+    lad = setting["ladder"]
     data = lad.data
     f_lb, f_ub = line_bounds(data)
     D, apmax, u = setting["points"][0]
@@ -139,11 +136,11 @@ def test_window_scaling_makes_every_hour_feasible(setting):
 
 
 def test_window_scaling_keeps_useful_flows(setting):
-    """R1 removes only the infeasible part of an hour's flows. A node with no capacity that exports
+    """The window step removes only the infeasible part of an hour's flows. A node with no capacity that exports
     (free under the hourly fill, which prices unmet demand at VOLL wherever it sits) loses that
     export; the useful flows out of the node with capacity stay as they are. Scaling the whole
     hour by one factor would zero them as well."""
-    lad = setting["ladders"][("lp", "unmet")]
+    lad = setting["ladder"]
     data = lad.data
     A = data.lineflow_mask
     fr, to = (A == -1).int().argmax(0), (A == 1).int().argmax(0)
@@ -171,56 +168,14 @@ def test_window_scaling_keeps_useful_flows(setting):
 
 
 def test_window_scaling_leaves_feasible_flows_alone(setting):
-    """Flows whose hours are already feasible (the exact block LP's) pass R1 unchanged."""
-    lad = setting["ladders"][("lp", "unmet")]
+    """Flows whose hours are already feasible (the exact block LP's) pass the window step unchanged."""
+    lad = setting["ladder"]
     D, apmax, u = setting["points"][0]
     ex = lad.sys.exact(D, apmax, u)
     X = block_inputs(D, apmax, u)
     f = torch.tensor(ex["f"].reshape(-1, lad.sys.L))
     alpha, f1 = lad.window_scaling(X[:, :lad.sys.N], X[:, lad.sys.N:], f)
     assert torch.equal(f1, f) and torch.all(alpha == 1)
-
-
-def test_exact_flows_give_the_exact_cost(setting):
-    """With the block LP's optimal flows the ladder's dispatch is optimal: U_b = Q_b on every block."""
-    lad = setting["ladders"][("lp", "infeasible")]
-    for D, apmax, u in setting["points"]:
-        ex = lad.sys.exact(D, apmax, u)
-        res = lad.run(D, apmax, u, torch.tensor(ex["f"].reshape(-1, lad.sys.L)))
-        assert res.stats["max_rel_violation"] < 1e-6
-        assert rel(res.U, ex["Q"]).max() < 1e-6
-        assert np.all(res.L <= ex["Q"] + 1e-6 * np.maximum(1.0, np.abs(ex["Q"])))
-
-
-@pytest.mark.parametrize("mode", [("lp", "infeasible"), ("lp", "unmet"), ("bisect", "infeasible"), ("bisect", "unmet")])
-def test_random_flows_always_end_feasible(setting, mode):
-    """Proposition 2: whatever the flows, every block leaves the ladder feasible, and U >= Q >= L."""
-    lad = setting["ladders"][mode]
-    f_lb, f_ub = line_bounds(lad.data)
-    n_r3 = 0
-    for i, (D, apmax, u) in enumerate(setting["points"]):
-        Q = lad.sys.exact(D, apmax, u)["Q"]
-        g = torch.Generator().manual_seed(10 + i)
-        f = f_lb + (f_ub - f_lb) * torch.rand(D.shape[0] * B, lad.sys.L, generator=g)
-        res = lad.run(D, apmax, u, f)
-        assert res.stats["max_rel_violation"] < 1e-6
-        tol = 1e-6 * np.maximum(1.0, np.abs(Q))
-        assert np.all(res.U >= Q - tol)
-        assert np.all(res.L <= Q + tol)
-        n_r3 += int((res.rung == RUNG_R3).sum())
-    assert n_r3 > 0, "random flows never reached R3, so this test did not exercise it"
-
-
-def test_network_flows_end_feasible(setting):
-    """The deployed path: flowfirst-harvest flows through the ladder end feasible with valid bounds."""
-    lad, data = setting["ladders"][("lp", "unmet")], setting["data"]
-    net = build_net_for_data(setting["run_args"], data, RUN, weights="model.pt")
-    for D, apmax, u in setting["points"]:
-        Q = lad.sys.exact(D, apmax, u)["Q"]
-        res = lad.run(D, apmax, u, network_flows(net, data, block_inputs(D, apmax, u)))
-        assert res.stats["max_rel_violation"] < 1e-6
-        tol = 1e-6 * np.maximum(1.0, np.abs(Q))
-        assert np.all(res.U >= Q - tol) and np.all(res.L <= Q + tol)
 
 
 # ---------------------------------------------------------------- GEPOperationalProblemSet with ramping

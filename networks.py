@@ -1458,8 +1458,9 @@ class FlowFirstGNN(nn.Module):
         return torch.cat([p, f, unmet], dim=1), f_raw, f
 
 
-class FlowFirstSpaceTime(nn.Module):
-    """Ways 2-i and 2-ii of docs/ramping-surrogate-design.tex: one ramping block of B hours as a space-time graph.
+class TimeExpandedGNN(nn.Module):
+    """Time-Expanded GNN: one ramping block of B hours as a time-expanded graph (a copy of the grid per hour,
+    linked across hours by ramp edges); predicts the line flows of every hour.
 
     Vertices: a node vertex (n, t) per node and hour, and a technology vertex (s, t) per ramp-limited
     technology (ramp limit below its unit size) and hour, attached to its node in that hour. Edges: line
@@ -1468,24 +1469,19 @@ class FlowFirstSpaceTime(nn.Module):
     each round adds, in this order: line edges, ramp edges from their two technology-hours, technology
     vertices from their node and both ramp edges, node vertices from the hourly update plus the sum of
     their technologies. The readout is the hourly one: line flows only, sigmoid-repaired into the
-    limits, then the hourly merit-order fill; the ramp ladder repairs the rest.
+    limits; the block repair and dispatch downstream handle the ramp rows.
 
     The two paths into the hourly stream, the technology-to-node update and the hour embedding, start
     at zero, so before training the network returns exactly the hourly GNN's flows.
-
-    With paths=True (Way 2-ii) each technology-hour also reads out a correction in MW to that
-    technology's output (`path_head`, last layer zero, scaled by the technology's capacity spread);
-    flowfirst/spacetime.py adds it to the merit-order output and clips the sum into the ramp limits.
 
     Input X [K, B*N + B*G + G]: demand per hour, available capacity A*UnitCap*u per hour, and the
     ramp room rho = R*u per technology (the block set's layout). Technology and ramp features (capacity
     and ramp room) are z-scored per technology with training-set statistics.
     """
 
-    def __init__(self, data, ramp_frac, B, X_train, hidden=128, rounds=3, id_embed=8, layernorm=False, antisym=False,
-                 paths=False):
+    def __init__(self, data, ramp_frac, B, X_train, hidden=128, rounds=3, id_embed=8, layernorm=False, antisym=False):
         super().__init__()
-        self.data, self.B, self.rounds, self.paths = data, B, rounds, paths
+        self.data, self.B, self.rounds = data, B, rounds
         N, G = data.num_n, data.num_g
         dev = data.node_to_gen_mask.device
         slow = torch.nonzero(torch.as_tensor(ramp_frac, device=dev) < 1.0).flatten()
@@ -1514,10 +1510,6 @@ class FlowFirstSpaceTime(nn.Module):
         for m in self.tech_to_node:
             nn.init.zeros_(m[-1].weight)
             nn.init.zeros_(m[-1].bias)
-        if paths:
-            self.path_head = mlp(hidden, 1)
-            nn.init.zeros_(self.path_head[-1].weight)
-            nn.init.zeros_(self.path_head[-1].bias)
 
     def split(self, X):
         """D [K, B, N], cap [K, B, G], rho [K, G] from block rows."""
@@ -1530,8 +1522,8 @@ class FlowFirstSpaceTime(nn.Module):
         return torch.cat([D, cap], dim=2).reshape(-1, D.shape[2] + cap.shape[2])
 
     def forward(self, X):
-        """Returns f [K, B, L] (repaired line flows), f_raw [K, B, L], and with paths the output
-        correction [K, B, S] in MW of each ramp-limited technology (None without)."""
+        """Returns f [K, B, L] (line flows after the sigmoid into the limits) and f_raw [K, B, L]
+        (the readout before it)."""
         hn, B = self.hourly, self.B
         D, cap, rho = self.split(X)
         K, S = D.shape[0], len(self.slow)
@@ -1568,8 +1560,7 @@ class FlowFirstSpaceTime(nn.Module):
         if hn.antisym:
             f_raw = f_raw - hn.readout(torch.cat([e, ht, hf], dim=-1)).squeeze(-1)
         f = hn.f_lb + (hn.f_ub - hn.f_lb) * torch.sigmoid(f_raw.to(X.dtype))
-        corr = self.path_head(g).squeeze(-1).to(X.dtype) * self.cap_std if self.paths else None
-        return f.reshape(K, B, -1), f_raw.reshape(K, B, -1), corr
+        return f.reshape(K, B, -1), f_raw.reshape(K, B, -1)
 
 
 def load(args, data, save_dir):

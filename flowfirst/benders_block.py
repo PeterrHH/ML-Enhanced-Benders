@@ -1,0 +1,142 @@
+"""The block surrogate inside Benders: gep_benders.py's inexact subproblems when the unit is a ramping block.
+
+For every block b of a sample at one investment u, the paper's pipeline (Section 13) returns
+  U_b        the cost of a feasible dispatch: network flows, the repair (beta_t, k*), then the merit-order
+             screen and the node LP where it breaks a ramp limit. So U_b >= Q_b(u).
+  L_b, g_b   the cut theta_b >= L_b + gamma_b (u' - u), from prices that bound Q_b for any value
+             (flowfirst.dispatch.pipeline_bound). It is the block's dual function at fixed prices, affine in u,
+             so it holds at every u', not only at u.
+Both are valid: in the inexact phase the master's lower bound stays a true lower bound and every upper bound is
+the cost of a real plan. The surrogate only makes the cuts weaker than the exact block LP's.
+
+Optionally (polish_sweeps > 0) the hourly line polish (flowfirst.dual.Polish: an exact line search per line on
+the hour's merit-order cost) runs between the network and the repair. It is not part of Section 13; it moves
+flows the network leaves just short of a binding line limit onto it, which matters most in hours that shed load
+(every MW short costs VOLL). The repair still runs after it, so both bounds stay valid.
+
+Costs are unweighted here; gep_benders multiplies by pWeight. Everything runs on the CPU in float64. With
+net_dtype=torch.float32 only the network's layers run in float32: it standardizes its inputs and squashes its
+output into the line limits in float64, so the repair, the dispatch and the cut, and with them the validity of
+both bounds, do not change.
+"""
+import copy
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from flowfirst.block import BlockSystem, _np
+from flowfirst.dispatch import BlockPipeline, pipeline_bound
+from flowfirst.dual import DualRecovery, Polish
+from flowfirst.TimeExpandedGNN import VARIANTS, load_time_expanded, ramp_frac
+from networks import line_bounds
+
+#! The pipeline builds its constants in torch's default dtype. flowfirst.dual already set float64 on import
+#! (through flowfirst.train); stated here because the surrogate depends on it.
+torch.set_default_dtype(torch.float64)
+
+
+def is_time_expanded_run(run_dir):
+    """A run of flowfirst/train_block.py: one Time-Expanded GNN for ramping blocks (old runs say flowfirst-spacetime)."""
+    path = Path(run_dir) / "args.json"
+    return path.exists() and json.load(open(path)).get("variant") in VARIANTS
+
+
+def cast_layers(net, dtype):
+    """A copy of the Time-Expanded GNN whose layers compute in `dtype`. The forward pass standardizes the
+    features and applies the sigmoid into the line limits in the input's dtype, so with float64 inputs only the
+    encoders, message passing and readout change precision. The problem data stays shared."""
+    net = copy.deepcopy(net, memo={id(net.data): net.data})
+    for p in net.parameters():
+        p.data = p.data.to(dtype)
+    for name in ("A_in", "A_out"):                     # incidence matrices the rounds multiply hidden states with
+        setattr(net.hourly, name, getattr(net.hourly, name).to(dtype))
+    return net
+
+
+class BlockSurrogate:
+    """The trained Time-Expanded GNN run in `run_dir`, with its repair, dispatch and cut, on Benders' own problem.
+
+    Args:
+        run_dir: a flowfirst/train_block.py run (args.json + checkpoint).
+        data: Benders' operational problem (GEPOperationalProblemSet): costs, VOLL, line limits, topology.
+        gep: the GEP instance after set_ramping(B), with this run's ramp rates in pRamping.
+        weights: checkpoint file in run_dir.
+        solver / gurobi_env: the run's LP solver and Gurobi environment, for the node LPs.
+        net_dtype: precision of the network's layers (see the module docstring).
+        polish_sweeps: hourly line-polish sweeps between the network and the repair (0: the Section 13 pipeline).
+        price_tol: congestion tolerance of the hourly price recovery, one of the cut's two price sets.
+
+    Fails if the run was trained for another block length, other ramp-limited technologies, or another system
+    (costs, VOLL, line limits, topology), or if `data` and `gep` disagree on the system.
+    """
+
+    def __init__(self, run_dir, data, gep, weights="model_best.pt", solver="gurobi", gurobi_env=None,
+                 net_dtype=torch.float64, polish_sweeps=0, price_tol=1e-2, copies=64):
+        a = json.load(open(Path(run_dir) / "args.json"))
+        B = int(gep.ramp_block_hours_)
+        if int(a["block_hours"]) != B:
+            raise ValueError(f"{run_dir} was trained on blocks of {a['block_hours']} h, this run has {B} h.")
+        frac = ramp_frac(gep)
+        slow = [list(g) for g, r in zip(gep.G, frac.tolist()) if r < 1.0]
+        if slow != [list(g) for g in a["slow_technologies"]]:
+            raise ValueError(f"{run_dir} was trained with ramp-limited technologies {a['slow_technologies']}; "
+                             f"this run's ramp rates make {slow} ramp-limited.")
+        self.system = BlockSystem.from_gep(gep, B, solver)
+        self._check_same_system(data)
+        self.net = load_time_expanded(run_dir, data, gep, weights=weights)
+        if net_dtype != torch.float64:
+            self.net = cast_layers(self.net, net_dtype)
+        self.pipe = BlockPipeline(data, frac, B, solver=solver, copies=copies, gurobi_env=gurobi_env)
+        self.recovery = DualRecovery(data, tol=price_tol)
+        self.polish, self.polish_sweeps = Polish(data), int(polish_sweeps)
+        self.name, self.weights, self.net_dtype, self.B = Path(run_dir).name, weights, net_dtype, B
+
+    def _check_same_system(self, data):
+        """The repair and dispatch read `data`, the cut reads `gep`: they must describe one system."""
+        s = self.system
+        f_lb, f_ub = line_bounds(data)
+        pairs = {"variable costs": (s.V, data.cost_vec), "VOLL": (s.voll, data.pVOLL),
+                 "generator nodes": (s.M, data.node_to_gen_mask), "lines": (s.A, data.lineflow_mask),
+                 "import limits": (s.f_lb, f_lb), "export limits": (s.f_ub, f_ub)}
+        bad = [k for k, (x, y) in pairs.items() if not np.allclose(np.asarray(x, dtype=float), _np(y))]
+        if bad:
+            raise ValueError(f"The operational problem and the GEP instance differ in: {', '.join(bad)}.")
+
+    def __call__(self, D, apmax, u):
+        """Every block at its investment: D [K, B, N], apmax [K, B, G], u [K, G] (numpy).
+
+        Returns U [K] and L [K] (upper and lower bound on each block's cost), slopes [K, G] (gamma: the cut is
+        theta_b >= L_b + slopes_b (u' - u_b)), lam [K, B, N] (the dispatch's node prices), times {stage: s}
+        and stats: the share of hours the repair scaled (beta_t < 1), of blocks it scaled (k* < 1), of
+        node-blocks that needed the node LP, and of blocks whose cut took the node prices."""
+        K = D.shape[0]
+        u = np.asarray(u, dtype=float)
+        cap = apmax * u[:, None, :]
+        X = torch.as_tensor(np.concatenate([D.reshape(K, -1), cap.reshape(K, -1), self.system.rho(u)], axis=1))
+        Dt, capt, rhot = self.net.split(X)
+        t = {}
+        with torch.no_grad():
+            t0 = time.perf_counter()
+            f0 = self.net(X)[0]
+            t["network"] = time.perf_counter() - t0
+            t0 = time.perf_counter()
+            if self.polish_sweeps:
+                f0 = self.polish(self.net.hours(Dt, capt), f0.reshape(K * self.B, -1),
+                                 self.polish_sweeps)[0].reshape(f0.shape)
+            t["polish"] = time.perf_counter() - t0
+            t0 = time.perf_counter()
+            rep = self.pipe.repair(f0, Dt, capt, rhot)
+            t["repair"] = time.perf_counter() - t0
+            t0 = time.perf_counter()
+            out = self.pipe.dispatch(Dt - rep["imp2"], Dt, capt, rhot)
+            t["dispatch"] = time.perf_counter() - t0
+            t0 = time.perf_counter()
+            L, slopes, node_prices = pipeline_bound(self.system, self.recovery, {**rep, **out}, D, apmax, u)
+            t["cut"] = time.perf_counter() - t0
+        share = lambda x: float(x.double().mean())
+        stats = {"hours_scaled": share(rep["beta"] < 1), "blocks_scaled": share(rep["k"] < 1),
+                 "node_lp_share": share(out["lp"]), "node_price_share": node_prices}
+        return dict(U=out["U"].numpy(), L=L, slopes=slopes, lam=out["lam"].numpy(), times=t, stats=stats)

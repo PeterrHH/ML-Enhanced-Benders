@@ -329,6 +329,20 @@ def _to_numpy(a):
     return np.asarray(a)
 
 
+#! The variant names flowfirst/TimeExpandedGNN.py's VARIANTS lists, repeated so the check needs no flowfirst import.
+TIME_EXPANDED_VARIANTS = ("flowfirst-time-expanded", "flowfirst-spacetime")   # the second: runs saved before the rename
+
+
+def is_time_expanded_run(run_dir):
+    """A flowfirst/train_block.py run: one Time-Expanded GNN for ramping blocks. Read from args.json alone,
+    so deciding does not import flowfirst (which sets torch's default dtype to float64)."""
+    path = os.path.join(run_dir, "args.json")
+    if not os.path.exists(path):
+        return False
+    with open(path) as f:
+        return json.load(f).get("variant") in TIME_EXPANDED_VARIANTS
+
+
 class SampleStructure:
     """
     Everything Benders reads from one sample's constraint matrices.
@@ -442,7 +456,7 @@ class BendersSolver():
                  solver="gurobi", solver_log_dir=None, solver_tee=False, dump_master=False,
                  master_mip_gap=MASTER_MIP_GAP, lp_phase_tol=None,
                  refine_change_tol=None, refine_stall_iters=None, refine_stall_tol=1e-4,
-                 refine_gap_tol=None):
+                 refine_gap_tol=None, block_surrogate=None, surrogate_ub=False, surrogate_audit=False):
 
         self.gep_data = gep_data
         self.operational_data = operational_data
@@ -486,6 +500,24 @@ class BendersSolver():
         self.gap_gate_threshold = None if gap_gate_threshold is None else float(gap_gate_threshold)
         self.gap_gate_action = gap_gate_action
         self._last_gate_stats = None
+        #! Block surrogate (flowfirst/benders_block.py): answers ramping blocks on inexact iterations. Its upper
+        #! bound is the cost of a feasible dispatch and its cuts are valid, so leaving a block out of a cut would
+        #! only weaken the master: the gap gate re-solves flagged blocks instead.
+        #!   surrogate_ub:    its upper bounds count toward the best upper bound (and so toward stopping);
+        #!                    off by default, so only exact upper bounds count, as for the PDL nets.
+        #!   surrogate_audit: also solve every block exactly on inexact iterations, for the iteration log only
+        #!                    (accuracy along the Benders path; not timed, never used by the algorithm).
+        if block_surrogate is not None and gap_gate_threshold is not None and gap_gate_action != "resolve":
+            raise ValueError("With the block surrogate the gap gate can only re-solve flagged blocks "
+                             "(gap_gate_action='resolve'): its cuts are valid, dropping one only weakens the master.")
+        self.block_surrogate = block_surrogate
+        self.surrogate_ub = bool(surrogate_ub)
+        self.surrogate_audit = bool(surrogate_audit)
+        self._last_surr = None        # surrogate stats of this iteration (None on exact iterations)
+        self._ub_valid = False        # this iteration's UB is the cost of a real plan (exact, or block surrogate)
+        self.surr_hist = []
+        self.ub_valid_hist = []
+        self.best_ub_source = None    # "exact" or "surrogate": which kind of iteration set best_upper_bound
         self.gate_flagged_hist = []
         self.gate_resolved_hist = []
         self.gate_dropped_hist = []
@@ -1236,7 +1268,9 @@ class BendersSolver():
     ):
         s = struct
         if s.B > 1:
-            return self._block_cuts(data, sample, dual_vals, ramp_duals, b_ineqs, b_eqs, s, investments)
+            slopes_u, rhs_u = compute_per_unit_cuts(data, dual_vals, ramp_duals, b_ineqs, b_eqs, s)
+            return self._block_cuts(data, sample, s, investments, slopes_u, rhs_u,
+                                    compute_shadow_prices(data, dual_vals), compute_investment_duals(data, dual_vals, s))
 
         #! Hours the gap gate dropped contribute nothing to a cut. Zeroing their duals removes
         #! them from every sum below (slope and rhs alike); the grouped modes additionally leave
@@ -1309,16 +1343,18 @@ class BendersSolver():
             for k, group in groups
         ]
     
-    def _block_cuts(self, data, sample, dual_vals, ramp_duals, b_ineqs, b_eqs, s, investments):
-        """Cuts when the subproblem unit is a ramping block (s.B > 1).
+    def _block_cuts(self, data, sample, s, investments, slopes_u, rhs_u, prices, slope_features):
+        """Cuts when the subproblem unit is a ramping block (s.B > 1), from per-block cuts
+        slope_k @ u - theta_k <= rhs_k: the exact duals' (compute_per_unit_cuts) or the block surrogate's.
 
         Same modes and theta bookkeeping as the hourly path, over blocks instead of
         hours: groups are groups of blocks, per-unit thetas are per block, and a
-        group's cut sums its blocks' disaggregated cuts (compute_per_unit_cuts), which
-        is what the hourly path computes when every block is one hour.
+        group's cut sums its blocks' cuts, which is what the hourly path computes when
+        every block is one hour. The dynamic groupings cluster blocks on `prices` (balance
+        prices per hour, [T, N]), `slope_features` (per hour [T, G] from exact duals, or the
+        block slopes [K, G] from the surrogate) or the installed capacity.
         """
         G = data.num_g
-        slopes_u, rhs_u = compute_per_unit_cuts(data, dual_vals, ramp_duals, b_ineqs, b_eqs, s)
 
         def cut(units, num_alpha, alpha_cols):
             lhs = np.zeros((1, G + num_alpha))
@@ -1331,11 +1367,11 @@ class BendersSolver():
 
         if self.cut_selection in ("kmeans_dynamic", "kmeans_dynamic_shared"):
             if self.dynamic_cluster_features == "price":
-                features = compute_shadow_prices(data, dual_vals)
+                features = prices
             elif self.dynamic_cluster_features == "capacity":
                 features = self._capacity_features(data, sample, investments)
             else:
-                features = compute_investment_duals(data, dual_vals, s)
+                features = slope_features
             self.cut_groups = make_kmeans_dual_groups(s.per_unit(features), self.cut_selection_k)
 
         if self.cut_selection == "kmeans_dynamic_shared":
@@ -1363,9 +1399,10 @@ class BendersSolver():
 
     def solve_subproblems(self, data, compact, sample, investments, exact=True):
         '''
-        Solve all hourly subproblems (exact LPs or PDL) at the given investment
-        and return the Benders cuts. Uses the cached SampleStructure, so the
-        full-horizon matrices are never held here.
+        Solve all subproblems at the given investment and return the Benders cuts: exact LPs
+        (hours, or ramping blocks), the PDL nets (hours), or the block surrogate (ramping blocks,
+        flowfirst/benders_block.py). Uses the cached SampleStructure, so the full-horizon matrices
+        are never held here.
         '''
         if compact:
             raise NotImplementedError("solve_subproblems supports compact=False only.")
@@ -1387,41 +1424,26 @@ class BendersSolver():
         t_solve_wall = 0.0
         t_pdl = 0.0
         self._last_cut_tight = None
+        self._last_surr = None
         ramp_duals = None
+        block_cuts = None   # the block surrogate's per-block cuts and clustering features (inexact, B > 1)
+        surrogate = not exact and s.B > 1
 
-        if not exact and s.B > 1:
-            raise NotImplementedError("Ramping blocks need exact subproblems: the PDL nets "
-                                      "predict single hours without ramp rows.")
+        if surrogate and self.block_surrogate is None:
+            raise NotImplementedError("Inexact ramping blocks need a Time-Expanded GNN run (--primal-net-dir "
+                                      "<a flowfirst/train_block.py run>): the PDL nets predict single "
+                                      "hours without ramp rows.")
 
         if exact:
-            lp = self._hourly_lp(s)
-
-            obj_vals    = [None] * s.K
-            primal_vals = [None] * num_timesteps
-            dual_vals   = [None] * num_timesteps
-            inf_times   = [None] * s.K
-
             # --- Phase 2: LP solves (sequential: see __init__ on parallel_subproblems) ---
             t0 = time.time()
             if s.B == 1:
+                lp = self._hourly_lp(s)
+                obj_vals, dual_vals, inf_times = [None] * s.T, [None] * s.T, [None] * s.T
                 for t in range(num_timesteps):
-                    obj_vals[t], primal_vals[t], dual_vals[t], inf_times[t] = lp.solve(b_ineqs_np[t], b_eqs_np[t])
+                    obj_vals[t], _, dual_vals[t], inf_times[t] = lp.solve(b_ineqs_np[t], b_eqs_np[t])
             else:
-                #! One LP per block. Its duals are split back into the per-hour layout
-                #! [ineq R | eq N] the cut, clustering and diagnostics code reads, plus
-                #! the block's ramp duals, which only the cut slope needs.
-                B, R, N = s.B, s.R, s.Re
-                ramp_rhs = s.ramp_rhs_at(investments)
-                ramp_duals = np.empty((s.K, s.n_ramp))
-                for k in range(s.K):
-                    hrs = slice(k * B, (k + 1) * B)
-                    obj_vals[k], x, duals, inf_times[k] = lp.solve(
-                        np.concatenate([b_ineqs_np[hrs].ravel(), ramp_rhs]), b_eqs_np[hrs].ravel())
-                    hour_ineq = duals[:B * R].reshape(B, R)
-                    ramp_duals[k] = duals[B * R:B * R + s.n_ramp]
-                    hour_eq = duals[B * R + s.n_ramp:].reshape(B, N)
-                    dual_vals[hrs] = list(np.concatenate([hour_ineq, hour_eq], axis=1))
-                    primal_vals[hrs] = list(np.asarray(x).reshape(B, -1))
+                obj_vals, dual_vals, ramp_duals, inf_times = self._exact_blocks(s, investments, b_ineqs_np, b_eqs_np)
             t_solve_wall = time.time() - t0
 
             primal_obj_val_total = float(np.sum(obj_vals))
@@ -1439,6 +1461,15 @@ class BendersSolver():
                 "cut_tight_rel_max_hour": float(np.max(np.abs(err_t) / np.maximum(np.abs(obj_vals), 1.0))),
             }
 
+        elif surrogate:
+            # --- Block surrogate branch: every block through the paper's pipeline ---
+            t0 = time.time()
+            primal_t, dual_t, block_cuts, inference_time_total = self._surrogate_blocks(
+                data, s, investments, b_ineqs_np, b_eqs_np)
+            primal_obj_val_total, dual_obj_val_total = float(primal_t.sum()), float(dual_t.sum())
+            self._last_gap_stats = self._compute_gap_stats(primal_t, dual_t)
+            t_pdl = time.time() - t0
+
         else:
             # --- PDL branch ---
             t0 = time.time()
@@ -1446,13 +1477,18 @@ class BendersSolver():
                 [b_eqs_np, b_ineqs_np[:, self.operational_data.capacity_ub_indices]],
                 axis=1,
             ))
-            primal_obj_val_total, dual_obj_val_total, primal_vals, dual_vals, inference_time_total = \
+            primal_obj_val_total, dual_obj_val_total, _, dual_vals, inference_time_total = \
                 self.solve_matrix_problem_PDL(X)
             t_pdl = time.time() - t0
+        #! An upper bound that is the cost of a real plan: exact LPs, or the surrogate's feasible dispatch.
+        self._ub_valid = bool(exact or surrogate)
 
         # --- Phase 2b: gap gate (inexact iterations only; a no-op unless a threshold is set) ---
         keep_mask = None
-        if not exact:
+        if surrogate:
+            block_cuts, primal_obj_val_total, dual_obj_val_total = self._apply_block_gate(
+                data, s, investments, b_ineqs_np, b_eqs_np, block_cuts, primal_obj_val_total, dual_obj_val_total)
+        elif not exact:
             dual_vals, keep_mask, primal_obj_val_total, dual_obj_val_total = self._apply_gap_gate(
                 s, b_ineqs_np, b_eqs_np, dual_vals, primal_obj_val_total, dual_obj_val_total
             )
@@ -1461,14 +1497,17 @@ class BendersSolver():
 
         # --- Phase 3: cut building ---
         t0 = time.time()
-        benders_cuts = self.find_benders_cuts_grouped_batch(
-            data=data, compact=compact, sample=sample,
-            dual_vals=np.array(dual_vals), b_ineqs=b_ineqs_np, b_eqs=b_eqs_np,
-            struct=s,
-            investments=np.asarray(investments, dtype=float),
-            keep_mask=keep_mask,
-            ramp_duals=ramp_duals,
-        )
+        if surrogate:
+            benders_cuts = self._block_cuts(data, sample, s, np.asarray(investments, dtype=float), *block_cuts)
+        else:
+            benders_cuts = self.find_benders_cuts_grouped_batch(
+                data=data, compact=compact, sample=sample,
+                dual_vals=np.array(dual_vals), b_ineqs=b_ineqs_np, b_eqs=b_eqs_np,
+                struct=s,
+                investments=np.asarray(investments, dtype=float),
+                keep_mask=keep_mask,
+                ramp_duals=ramp_duals,
+            )
         t_cuts = time.time() - t0
 
         t_fn_total = time.time() - t_fn_start
@@ -1478,6 +1517,16 @@ class BendersSolver():
                   f"struct={t_getmat:.3f}s build={t_build:.3f}s "
                   f"solve_wall={t_solve_wall:.2f}s (sum_solve={inference_time_total:.2f}s, "
                   f"pyomo={t_solve_wall - inference_time_total:.2f}s) cuts={t_cuts:.2f}s", flush=True)
+        elif surrogate:
+            st = self._last_surr
+            print(f"[solve_subproblems BLOCK SURROGATE K={s.K} blocks] total={t_fn_total:.2f}s | "
+                  f"network={st['surr_t_network']:.3f}s polish={st['surr_t_polish']:.3f}s "
+                  f"repair={st['surr_t_repair']:.3f}s "
+                  f"dispatch={st['surr_t_dispatch']:.3f}s cut={st['surr_t_cut']:.3f}s cuts={t_cuts:.2f}s | "
+                  f"hours scaled {st['surr_hours_scaled']:.1%}, node LP {st['surr_node_lp_share']:.1%}, "
+                  f"UB-LB {self._last_gap_stats['gap_abs_total'] / max(abs(primal_obj_val_total), 1e-10):.2e}"
+                  + (f" | exact: cost gap {st['audit_cost_gap']:.2e}, bound gap {st['audit_bound_gap']:.2e}"
+                     if self.surrogate_audit else ""), flush=True)
         else:
             print(f"[solve_subproblems PDL T={num_timesteps}] total={t_fn_total:.2f}s | "
                   f"struct={t_getmat:.3f}s build={t_build:.3f}s pdl={t_pdl:.2f}s "
@@ -1485,6 +1534,86 @@ class BendersSolver():
 
         print(f"Inference time: {inference_time_total}", flush=True)
         return primal_obj_val_total, dual_obj_val_total, benders_cuts, inference_time_total
+
+    def _exact_blocks(self, s, investments, b_ineqs_np, b_eqs_np, units=None):
+        """Exact block LPs (s.B > 1) of the blocks `units` (default: every block), in one persistent model that
+        only pushes right-hand sides and warm-starts block to block.
+
+        Duals come back in the per-hour layout [ineq R | eq N] that the cut, clustering and diagnostics code
+        reads, plus each block's ramp duals, which only the cut slope needs; blocks not solved keep zeros.
+        Returns obj [K], dual_vals [T, R+N], ramp_duals [K, n_ramp], solve times [K] (inside the solver).
+        """
+        lp = self._hourly_lp(s)
+        B, R, N = s.B, s.R, s.Re
+        ramp_rhs = s.ramp_rhs_at(investments)
+        obj, times = np.zeros(s.K), np.zeros(s.K)
+        dual_vals, ramp_duals = np.zeros((s.T, R + N)), np.zeros((s.K, s.n_ramp))
+        for k in (range(s.K) if units is None else units):
+            hrs = slice(k * B, (k + 1) * B)
+            obj[k], _, duals, times[k] = lp.solve(np.concatenate([b_ineqs_np[hrs].ravel(), ramp_rhs]),
+                                                  b_eqs_np[hrs].ravel())
+            dual_vals[hrs] = np.concatenate([duals[:B * R].reshape(B, R),
+                                             duals[B * R + s.n_ramp:].reshape(B, N)], axis=1)
+            ramp_duals[k] = duals[B * R:B * R + s.n_ramp]
+        return obj, dual_vals, ramp_duals, times
+
+    def _surrogate_blocks(self, data, s, investments, b_ineqs_np, b_eqs_np):
+        """Every block of the sample through the block surrogate (flowfirst/benders_block.py).
+
+        Returns the per-block upper and lower bounds (weighted by pWeight), the block cuts in this file's form
+        slope_k @ u - theta_k <= rhs_k with the features the dynamic groupings cluster on, and the surrogate's
+        time (network, repair, dispatch and cut, all counted). The surrogate's cut
+        theta_k >= L_k + gamma_k (u' - u) is slope_k = w gamma_k, rhs_k = w (gamma_k u - L_k).
+        """
+        from flowfirst.block import sample_blocks
+        w = self.pWeight
+        u = np.asarray(investments, dtype=float)
+        out = self.block_surrogate(*sample_blocks(s, u))
+        slopes_u = w * out["slopes"]
+        rhs_u = slopes_u @ u - w * out["L"]
+        primal_t, dual_t = w * out["U"], w * out["L"]
+        prices = w * out["lam"].reshape(s.T, -1)          # balance prices per hour, as the exact duals give them
+        surr = {f"surr_t_{k}": v for k, v in out["times"].items()}
+        surr.update({f"surr_{k}": v for k, v in out["stats"].items()})
+        if self.surrogate_audit:
+            obj, dual_vals, ramp_duals, _ = self._exact_blocks(s, u, b_ineqs_np, b_eqs_np)
+            slopes_x, _ = compute_per_unit_cuts(data, dual_vals, ramp_duals, b_ineqs_np, b_eqs_np, s)
+            Q = max(abs(obj.sum()), 1e-10)
+            surr.update(audit_Q=float(obj.sum()), audit_cost_gap=float((primal_t - obj).sum() / Q),
+                        audit_bound_gap=float((obj - dual_t).sum() / Q),
+                        audit_slope_err=float(np.abs(slopes_u - slopes_x).sum() / max(np.abs(slopes_x).sum(), 1e-10)))
+        self._last_surr = surr
+        return primal_t, dual_t, (slopes_u, rhs_u, prices, slopes_u), float(sum(out["times"].values()))
+
+    def _apply_block_gate(self, data, s, investments, b_ineqs_np, b_eqs_np, block_cuts, primal_total, dual_total):
+        """The gap gate for the block surrogate: a block whose own gap (U - L) / U exceeds the threshold is solved
+        exactly, and its exact value, cut and prices replace the surrogate's. Returns (block_cuts, primal_total,
+        dual_total). Its time is charged to the exact budget, as the hourly gate does."""
+        self._last_gate_stats = None
+        if self.gap_gate_threshold is None:
+            return block_cuts, primal_total, dual_total
+        t0 = time.time()
+        gs = self._last_gap_stats
+        rel_t = np.asarray(gs["rel_t"], dtype=float)
+        flagged = np.flatnonzero(rel_t > self.gap_gate_threshold)
+        slopes_u, rhs_u, prices, _ = (np.array(x, dtype=float, copy=True) for x in block_cuts)
+        if len(flagged):
+            obj, dual_vals, ramp_duals, _ = self._exact_blocks(s, investments, b_ineqs_np, b_eqs_np, units=flagged)
+            sl, rh = compute_per_unit_cuts(data, dual_vals, ramp_duals, b_ineqs_np, b_eqs_np, s)
+            slopes_u[flagged], rhs_u[flagged] = sl[flagged], rh[flagged]
+            hours = (flagged[:, None] * s.B + np.arange(s.B)[None, :]).ravel()
+            prices[hours] = compute_shadow_prices(data, dual_vals)[hours]
+            #! Exact block: its upper and lower bound both become the LP optimum.
+            primal_total += float((obj[flagged] - gs["primal_t"][flagged]).sum())
+            dual_total += float((obj[flagged] - gs["dual_t"][flagged]).sum())
+        elapsed = time.time() - t0
+        self.total_time_subproblem_exact += elapsed if len(flagged) else 0.0
+        self._last_gate_stats = {"n_flagged": int(len(flagged)), "n_resolved": int(len(flagged)), "n_dropped": 0,
+                                 "gate_time": float(elapsed), "gap_rel_max": float(rel_t.max()) if rel_t.size else 0.0}
+        if len(flagged):
+            print(f"[gap gate] {len(flagged)}/{s.K} blocks above {self.gap_gate_threshold:.3%} "
+                  f"(max {rel_t.max():.3%}) -> re-solved exactly in {elapsed:.2f}s", flush=True)
+        return (slopes_u, rhs_u, prices, slopes_u), primal_total, dual_total
 
     def find_benders_cut_batch(self, data, compact, sample, dual_vals, b_ineqs, b_eqs, struct):
         """Single aggregated cut over all hours (non-compact)."""
@@ -1580,6 +1709,12 @@ class BendersSolver():
             "cut_coef_max": self.cut_coef_max_hist,
             "cut_rhs_max": self.cut_rhs_max_hist,
         }
+
+    def surrogate_diagnostics(self):
+        """Per-iteration block surrogate columns for the iteration log (NaN on exact iterations); none
+        when no iteration used it."""
+        keys = list(dict.fromkeys(k for st in self.surr_hist if st for k in st))
+        return {k: [st.get(k, np.nan) if st else np.nan for st in self.surr_hist] for k in keys}
 
     def solve_with_benders(self, data, compact, sample):
 
@@ -1757,6 +1892,8 @@ class BendersSolver():
             self.cut_tight_rel_hist.append(tight["cut_tight_rel"] if tight else np.nan)
             self.cut_tight_rel_max_hour_hist.append(tight["cut_tight_rel_max_hour"] if tight else np.nan)
             self.lp_phase_hist.append(bool(in_lp))
+            self.surr_hist.append(self._last_surr)
+            self.ub_valid_hist.append(self._ub_valid)
 
             # master time only exists when i>0
             if i == 0:
@@ -1767,14 +1904,19 @@ class BendersSolver():
 
             # Check for optimality -- not in the LP phase: its u is fractional, so neither its
             # upper bound nor a repeated u says anything about the integer problem yet.
-            if self.exact and not in_lp:
+            #! Exact upper bounds always count; the block surrogate's (the cost of a feasible dispatch)
+            #! only with surrogate_ub.
+            ub_counts = self.exact or (self.surrogate_ub and self._ub_valid)
+            if ub_counts and not in_lp:
                 # print("Found upper bound:",upper_bound)
                 if upper_bound < self.best_upper_bound:
                     self.best_upper_bound = upper_bound
                     self.best_investment = investments_iter_k.clone()
+                    self.best_ub_source = "exact" if self.exact else "surrogate"
 
                 same_investment = (
-                    len(investments_all) >= 2
+                    self.exact
+                    and len(investments_all) >= 2
                     and torch.allclose(
                         investments_all[-1].to(torch.float64),
                         investments_all[-2].to(torch.float64),
@@ -1788,7 +1930,8 @@ class BendersSolver():
                 best_ub = self.best_upper_bound
                 if (best_ub - lower_bound) / max(1.0, abs(best_ub)) <= rel_tol:
                     optimal = True
-                    print('Done! Optimal solution found')
+                    print('Done! Optimal solution found' + (' (best upper bound from the block surrogate)'
+                                                            if self.best_ub_source == "surrogate" else ''))
                     print('Total number of iterations needed:', i)
                     print('Optimal objective value:', best_ub)
                 elif same_investment:
@@ -1962,7 +2105,8 @@ if __name__ == "__main__":
         dest="flowfirst_weights",
         default=None,
         help="Which checkpoint of a flow-first run to use: model.pt (default), "
-             "model_best.pt, or model_ema.pt for a run trained with --ema.",
+             "model_best.pt, or model_ema.pt for a run trained with --ema. A Time-Expanded "
+             "GNN run defaults to model_best.pt.",
     )
     parser.add_argument(
         "--flowfirst-polish-sweeps", "--flowfirst_polish_sweeps",
@@ -1970,7 +2114,8 @@ if __name__ == "__main__":
         type=int,
         default=None,
         help="Exact line-search sweeps over the predicted flows before each subproblem "
-             "answer (default 1). 0 uses the network's raw flows.",
+             "answer (default 1). 0 uses the network's raw flows. A Time-Expanded GNN run "
+             "defaults to 0 (the paper's pipeline); its polish runs before the repair.",
     )
     parser.add_argument(
         "--device",
@@ -2029,7 +2174,28 @@ if __name__ == "__main__":
         default=None,
         help="Override Benders_args.ramp_block_hours: ramp limits between consecutive hours "
              "inside blocks of this many hours (never across blocks). 1 or unset: no ramping. "
-             "Must divide sample_duration; needs --benders-setup Exact.",
+             "Must divide sample_duration. Inexact setups need --primal-net-dir pointing at a "
+             "Time-Expanded GNN run (flowfirst/train_block.py).",
+    )
+    #! Block surrogate (inexact setups with ramping); each also reads Benders_args with the same name.
+    parser.add_argument(
+        "--block-net-float32", "--block_net_float32",
+        dest="block_net_float32", action="store_true", default=None,
+        help="Run the Time-Expanded GNN's layers in float32 (about twice as fast); the repair, dispatch "
+             "and cut stay float64, so both bounds stay valid. Benders_args.block_net_float32.",
+    )
+    parser.add_argument(
+        "--surrogate-ub", "--surrogate_ub",
+        dest="surrogate_ub", action="store_true", default=None,
+        help="Let the block surrogate's upper bounds (the cost of a feasible dispatch) count toward the best "
+             "upper bound and the stopping test. Default: only exact upper bounds count. Benders_args.surrogate_ub.",
+    )
+    parser.add_argument(
+        "--surrogate-audit", "--surrogate_audit",
+        dest="surrogate_audit", action="store_true", default=None,
+        help="On block surrogate iterations also solve every block exactly and log the true cost, the "
+             "surrogate's cost and bound gaps and its slope error (iteration log columns audit_*). Not "
+             "timed, never used by the algorithm; for accuracy, not for timing. Benders_args.surrogate_audit.",
     )
     parser.add_argument(
         "--master-mip-gap", "--master_mip_gap",
@@ -2183,9 +2349,10 @@ if __name__ == "__main__":
         print(f"[override] ramp_block_hours = {args_cli.ramp_block_hours}")
     #! Ramping runs keep their own result files: the block length goes into the name.
     RAMP_B = int(args["Benders_args"].get("ramp_block_hours") or 1)
-    if RAMP_B > 1 and not args_cli.solve_direct and args["Benders_args"]["benders_setup"] != "Exact":
-        raise SystemExit("--ramp-block-hours needs --benders-setup Exact: the PDL nets predict "
-                         "single hours and have no ramp rows.")
+    for _key in ("block_net_float32", "surrogate_ub", "surrogate_audit"):
+        if getattr(args_cli, _key):
+            args["Benders_args"][_key] = True
+            print(f"[override] {_key} = True")
     for _key in ("refine_gap_tol", "refine_change_tol", "refine_stall_iters", "refine_stall_tol"):
         if getattr(args_cli, _key) is not None:
             args["Benders_args"][_key] = getattr(args_cli, _key)
@@ -2373,6 +2540,7 @@ if __name__ == "__main__":
                       "unset, so this run has no ramp rows. Set --ramp-block-hours to ramp.")
 
             # !Load primal and dual net
+            block_surrogate = None
             if not args_cli.solve_direct:
                 if args_cli.primal_net_dir or "primal_net_directory" in args["Benders_args"]:
                     primal_net_directory = under_root(
@@ -2383,16 +2551,24 @@ if __name__ == "__main__":
                     raise ValueError("Please provide a directory for the primal net in the config file under Benders_args with key 'primal_net_directory'")
                     primal_net_directory = "outputs/PDL/ED/3Nodes-FraBelGer/learn_primal:True_train:0.8_rho:0.5_rhomax:5000_alpha:10_L:10-OriginalCompletionClassification/repeat:0"
                 
+                #! With ramping, an inexact setup needs the Time-Expanded GNN (flowfirst/train_block.py):
+                #! the PDL nets and the hourly flow-first network predict single hours without ramp rows.
+                block_run = RAMP_B > 1 and is_time_expanded_run(primal_net_directory)
+                if RAMP_B > 1 and not block_run and benders_args["benders_setup"] != "Exact":
+                    raise SystemExit(f"--ramp-block-hours {RAMP_B} with --benders-setup {benders_args['benders_setup']} "
+                                     f"needs --primal-net-dir pointing at a Time-Expanded GNN run "
+                                     f"(flowfirst/train_block.py); {primal_net_directory} is not one.")
+
                 #! A flow-first run holds one network and no dual checkpoint: its prices are
                 #! constructed from the predicted flows, so the pair of interfaces this solver
                 #! calls comes from one directory and dual_net_directory is not read.
-                flowfirst_weights = (args_cli.flowfirst_weights
-                                     or benders_args.get("flowfirst_weights", "model.pt"))
+                flowfirst_weights = (args_cli.flowfirst_weights or benders_args.get("flowfirst_weights")
+                                     or ("model_best.pt" if block_run else "model.pt"))
                 #! By the presence of the checkpoint, not by importing flowfirst: its trainer sets the
                 #! global default dtype to float64 at import time, which the PDL path must not inherit.
-                use_flowfirst = os.path.exists(os.path.join(primal_net_directory, flowfirst_weights))
+                use_flowfirst = not block_run and os.path.exists(os.path.join(primal_net_directory, flowfirst_weights))
 
-                if use_flowfirst:
+                if use_flowfirst or block_run:
                     dual_net_directory = primal_net_directory
                 elif args_cli.dual_net_dir or "dual_net_directory" in args["Benders_args"]:
                     dual_net_directory = under_root(
@@ -2405,7 +2581,27 @@ if __name__ == "__main__":
                 print(f"Primal Net Directory: {primal_net_directory}")
                 print(f"Dual Net Directory: {dual_net_directory}")
 
-                if use_flowfirst:
+                if block_run:
+                    #! One network for whole blocks; its prices and cut come from the flows (flowfirst/benders_block.py).
+                    #! It runs on the CPU, one thread, with the node LPs on this run's solver and licence session.
+                    from flowfirst.benders_block import BlockSurrogate
+                    net_dtype = torch.float32 if benders_args.get("block_net_float32") else torch.float64
+                    #! The paper's pipeline has no polish: off unless asked for (the hourly runs default to 1).
+                    polish_sweeps = int(args_cli.flowfirst_polish_sweeps if args_cli.flowfirst_polish_sweeps is not None
+                                        else benders_args.get("flowfirst_polish_sweeps", 0))
+                    block_surrogate = BlockSurrogate(primal_net_directory, operational_data, gep_data,
+                                                     weights=flowfirst_weights, solver=SOLVER, net_dtype=net_dtype,
+                                                     polish_sweeps=polish_sweeps,
+                                                     gurobi_env=get_shared_env() if SOLVER == "gurobi" else None)
+                    primal_net = dual_net = None
+                    print(f"[block surrogate] {block_surrogate.name}/{flowfirst_weights}, blocks of {RAMP_B} h, "
+                          f"network layers in {str(net_dtype).split('.')[-1]}, {polish_sweeps} polish sweep(s), "
+                          f"on cpu (--device is not used); "
+                          f"surrogate upper bounds {'count' if benders_args.get('surrogate_ub') else 'do not count'} "
+                          f"toward the best upper bound"
+                          + ("; audit on (exact solves alongside, not timed)" if benders_args.get("surrogate_audit") else ""),
+                          flush=True)
+                elif use_flowfirst:
                     from flowfirst.dual import load_flowfirst_pair
 
                     polish_sweeps = int(args_cli.flowfirst_polish_sweeps
@@ -2499,6 +2695,9 @@ if __name__ == "__main__":
                     refine_stall_iters=args["Benders_args"].get("refine_stall_iters"),
                     refine_stall_tol=args["Benders_args"].get("refine_stall_tol", 1e-4),
                     refine_gap_tol=args["Benders_args"].get("refine_gap_tol"),
+                    block_surrogate=block_surrogate,
+                    surrogate_ub=bool(args["Benders_args"].get("surrogate_ub")),
+                    surrogate_audit=bool(args["Benders_args"].get("surrogate_audit")),
                 )
                 #! The tolerance profile goes into every result row, so a table can say what it compares.
                 tol_profile = {
@@ -2510,6 +2709,14 @@ if __name__ == "__main__":
                     "refine_change_tol": solver_kwargs["refine_change_tol"],
                     "refine_stall_iters": solver_kwargs["refine_stall_iters"],
                     "numeric_tol": NUMERIC_TOL,
+                }
+                #! Which surrogate answered the inexact ramping blocks, so a table can say what it compares.
+                surrogate_profile = {} if block_surrogate is None else {
+                    "surrogate": block_surrogate.name,
+                    "surrogate_weights": block_surrogate.weights,
+                    "surrogate_net_dtype": str(block_surrogate.net_dtype).split(".")[-1],
+                    "surrogate_polish_sweeps": block_surrogate.polish_sweeps,
+                    "surrogate_ub": solver_kwargs["surrogate_ub"],
                 }
                 for repeat in range(1):
                     for sample in sample_ids:
@@ -2617,6 +2824,10 @@ if __name__ == "__main__":
                                 "cut_tight_rel":  solver.cut_tight_rel_hist,
                                 "cut_tight_rel_max_hour": solver.cut_tight_rel_max_hour_hist,
                                 "lp_phase":       solver.lp_phase_hist,
+                                #! UB is the cost of a real plan (exact LPs, or the block surrogate's dispatch)
+                                "ub_valid":       solver.ub_valid_hist,
+                                #! Block surrogate: time per stage, repair and node-LP shares, audit columns
+                                **solver.surrogate_diagnostics(),
                                 #! Master state per iteration -- status, bound, gap, nodes and the
                                 #! cut coefficient range -- for tracing a master that stalls.
                                 **solver.master_diagnostics(),
@@ -2678,6 +2889,8 @@ if __name__ == "__main__":
                                 "wall_time": solver.wall_time,
                                 #! What ended the inexact phase: "investment repeated", or the practical trigger.
                                 "refine_reason": solver.refine_reason,
+                                **surrogate_profile,
+                                "best_ub_source": solver.best_ub_source,
                             }
                             all_results.append(result)
                             # break

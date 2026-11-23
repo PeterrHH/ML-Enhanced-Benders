@@ -18,7 +18,7 @@ from flowfirst.block import RUNG_FILL, RUNG_SHRINK, BlockLadder, BlockSystem  # 
 from flowfirst.dataset import load_or_create  # noqa: E402
 from flowfirst.fill import MeritOrderFill  # noqa: E402
 from flowfirst.rampdp import RampDP  # noqa: E402
-from flowfirst.spacetime import build_spacetime, dp_loss, ramp_frac  # noqa: E402
+from flowfirst.TimeExpandedGNN import build_time_expanded, dp_loss, ramp_frac  # noqa: E402
 from flowfirst.train import line_bounds  # noqa: E402
 
 BLOCKS = "data/ED_data_gen/GEP_block_data_N3_G6_L3_H876_B4_single.pkl"
@@ -212,7 +212,7 @@ def test_dp_loss_trains_the_flows(setting):
     gradient lowers the cost."""
     data, ds, idx, dp = setting["data"], setting["ds"], setting["idx"], setting["dp"]
     X, D, cap, rho, _ = block_arrays(ds, idx[:64])
-    net = build_spacetime(GNN, data, ds, X)
+    net = build_time_expanded(GNN, data, ds, X)
     dp_loss(dp, net, X).sum().backward()
     assert net.hourly.readout[-1].weight.grad.abs().sum() > 0
     with torch.no_grad():

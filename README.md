@@ -42,8 +42,8 @@ Ramp limits are being added to the GEP: within each **block of B consecutive hou
 |---|---|
 | Exact Benders and the direct solve with ramping (`--ramp-block-hours B`) | done; checked against the direct MIP within 1e-4 on every cut mode |
 | Training instances for ramping (`gen_GEP`, `--ramp-block-hours B`) | done: instance generation and the Benders solves (trajectories) |
-| Block harvest (labelled block data for training) | next |
-| Ramp-aware surrogate (time-expanded graph network) | in design |
+| Block harvest (labelled block data for training) | done |
+| Ramp-aware surrogate (Time-Expanded GNN, repair, dispatch, cut) | trained on 3 nodes; runs inside `gep_benders.py` (`Inexact_Refine`, see "Ramping inside blocks") |
 
 Design notes: `docs/ramping-blocks-plan.md`.
 
@@ -259,8 +259,28 @@ python gep_benders.py -c configs/config.json -s --sample-duration 876 --ramp-blo
 - **`--ramp-block-hours B`** (or `Benders_args.ramp_block_hours`) turns on ramp limits between consecutive hours inside blocks of B hours. There are never ramp limits across blocks, so blocks remain independent subproblems.
 - **Ramp rates** come from the `ramping_rate` column of `inputs/iGEP_data_generation.csv`, per technology and country (falling back to `ramping_value` in `inputs/scalars.toml`). They are re-read on every run, so cached datasets never hold stale rates. A generator without a rate stops a ramping run with an error that names it.
 - **The sample length** must divide 8760 and be a multiple of B: 24, 120, 876 (B = 4 or 6), 1752 or 8760 h.
-- **Ramping works only with `Exact` and the direct solve.** The current surrogates predict single hours.
+- **Inexact setups need a Time-Expanded GNN run** (`flowfirst/train_block.py`) as `--primal-net-dir`; the PDL nets and the hourly flow-first network predict single hours and are refused.
 - **Results** go to `outputs/Benders/<N>Node_Block<B>/`, laid out like `<N>Node/` with the same file names.
+
+#### Inexact Benders with exact refinement, with ramping
+
+```bash
+python gep_benders.py -c configs/config.json --benders-setup Inexact_Refine --sample-duration 876 --ramp-block-hours 4 \
+    --primal-net-dir flowfirst/runs/flowfirst-spacetime-repair-h64r4-e100 --flowfirst-polish-sweeps 1 --specific-name surrogate_polish1
+```
+
+In the inexact phase every block goes through the Time-Expanded GNN, the repair (β_t, k*), the merit-order screen with the node LP where it breaks a ramp limit, and the cut from the dispatch's prices (`flowfirst/benders_block.py`). Its upper bound is the cost of a feasible dispatch and its cuts are valid at every investment, so the lower bound is a true lower bound throughout. The switch to exact block LPs uses the usual triggers (gap below `refine_gap_tol`, a repeated investment, or the LP phase ending inexact).
+
+| Flag (or `Benders_args` key) | Default | Effect |
+|---|---|---|
+| `--flowfirst-weights` (`flowfirst_weights`) | `model_best.pt` | checkpoint of the run |
+| `--flowfirst-polish-sweeps` (`flowfirst_polish_sweeps`) | 0 | hourly line polish before the repair. Not in the paper's Section 13 pipeline; 1 sweep takes the dispatch cost to within ~1e-5 of exact on the 3-node samples (without: 0.1–2 %, mostly hours that shed load) |
+| `--block-net-float32` (`block_net_float32`) | off | network layers in float32 (about 2× faster); repair, dispatch and cut stay float64 |
+| `--surrogate-ub` (`surrogate_ub`) | off | the surrogate's upper bounds count toward the best upper bound and the stopping test |
+| `--surrogate-audit` (`surrogate_audit`) | off | also solve every block exactly on inexact iterations and log `audit_cost_gap`, `audit_bound_gap`, `audit_slope_err` (not timed; for accuracy, not timing) |
+| `--gap-gate-threshold` | off | blocks whose surrogate gap (U − L)/U exceeds it are re-solved exactly (`resolve` only) |
+
+The surrogate runs on the CPU with one thread; its node LPs use the run's solver. `total_time_subproblem_pdl` counts the whole pipeline (network, polish, repair, dispatch, cut); the exact side counts only time inside the solver. The iteration log adds `ub_valid` and `surr_*` columns (time per stage, share of hours with β_t < 1, of blocks with k* < 1, of node-blocks through the node LP, of blocks whose cut took the node prices); result rows add `surrogate`, `surrogate_weights`, `surrogate_net_dtype`, `surrogate_polish_sweeps`, `surrogate_ub` and `best_ub_source`.
 
 ### Running
 
@@ -341,7 +361,7 @@ python gen_GEP/solve_for_train.py
 python gen_GEP/create_GEP_for_training.py --horizon 876 --ramp-block-hours 4 -n 80
 python gen_GEP/solve_for_train.py --ramp-block-hours 4 --solve-only --check-direct
 python gen_GEP/solve_for_train.py --ramp-block-hours 4        # block dataset from those trajectories
-python flowfirst/eval_block_ladder.py                          # plan A (hourly net + ramp ladder) on its test split
+python flowfirst/eval_block_ladder.py                          # hourly net + block pipeline on the test split
 ```
 
 To train on a harvested hourly dataset, point `main.py` at it:
