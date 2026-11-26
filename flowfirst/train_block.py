@@ -41,15 +41,27 @@ import torch
 from torch.utils.tensorboard import SummaryWriter
 
 from flowfirst.block import BlockLadder, BlockSystem
-from flowfirst.dataset import load_or_create
+from flowfirst.dataset import load_or_create, resolve_config
 from flowfirst.dispatch import BlockPipeline
 from flowfirst.rampdp import RampDP
 from flowfirst.TimeExpandedGNN import VARIANT, build_time_expanded, dp_loss, ramp_frac
 from flowfirst.train import RUNS_DIR, Tee, init_wandb, make_run_dir
+from networks import line_bounds
 
 torch.set_default_dtype(torch.float64)
 GNN_KEYS = ("gnn_hidden", "gnn_rounds", "gnn_no_id_embed", "gnn_layernorm", "gnn_antisym")
 KINDS = ("imp", "exp", "ramp")
+
+
+def system_differences(data, ds):
+    """Grid quantities on which `data` (where the network, repair and dispatch read the grid) and the block set
+    `ds` (labels and validation) differ; empty when they describe one system."""
+    as_np = lambda x: np.asarray(x.detach().cpu() if torch.is_tensor(x) else x, dtype=float)
+    (lb_d, ub_d), (lb_s, ub_s) = line_bounds(data), line_bounds(ds)
+    pairs = {"variable costs": (data.cost_vec, ds.cost_vec), "VOLL": (data.pVOLL, ds.pVOLL),
+             "generator nodes": (data.node_to_gen_mask, ds.node_to_gen_mask),
+             "lines": (data.lineflow_mask, ds.lineflow_mask), "import limits": (lb_d, lb_s), "export limits": (ub_d, ub_s)}
+    return [k for k, (x, y) in pairs.items() if as_np(x).shape != as_np(y).shape or not np.allclose(as_np(x), as_np(y))]
 
 
 def violations(res):
@@ -62,6 +74,9 @@ def main():
     ap.add_argument("--block-data", default="data/ED_data_gen/GEP_block_data_N3_G6_L3_H876_B4_single.pkl")
     ap.add_argument("--config", default="flowfirst/configs/config-3node-blockhours.json",
                     help="flow-first config of the same system, for the merit-order fill and the hourly GNN")
+    ap.add_argument("--system-data", default=None,
+                    help="pickle the grid (costs, VOLL, line limits, topology) is read from, e.g. the block set's "
+                         "_hourly.pkl; default: the --config's direct_data_path. Only the grid is read from it.")
     ap.add_argument("--loss", choices=("repair", "dp"), default="repair")
     ap.add_argument("--lagrangian", action="store_true", help="add the augmented-Lagrangian terms (--loss repair)")
     ap.add_argument("--kappa", type=float, default=1e-2,
@@ -96,8 +111,18 @@ def main():
         raise SystemExit("--lagrangian goes with --loss repair")
     version = "dp" if cli.loss == "dp" else "repair-lagr" if cli.lagrangian else "repair"
 
-    data, args = load_or_create(cli.config)
+    if cli.system_data:
+        with open(cli.system_data, "rb") as fh:
+            data = pickle.load(fh)
+        with open(resolve_config(cli.config)) as fh:
+            args = json.load(fh)                           # only its wandb settings are read
+    else:
+        data, args = load_or_create(cli.config)
     ds = pickle.load(open(cli.block_data, "rb"))           # GEPOperationalProblemSet after set_ramping(B)
+    differ = system_differences(data, ds)
+    if differ:
+        raise SystemExit(f"{cli.system_data or cli.config} and {cli.block_data} describe different systems "
+                         f"({', '.join(differ)} differ); pass a grid file of the block set's system.")
     bi, B = ds.block_info, ds.ramp_block_hours_
     X, Q = ds.X, ds.opt_targets["obj"].numpy()
     split = bi["split"]
