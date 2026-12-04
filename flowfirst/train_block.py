@@ -22,6 +22,10 @@ of the paper's pipeline.
 Weights start at random. --init-from a flowfirst-gnn run instead loads its weights into the
 per-hour part (the cross-hour connections start at zero, so epoch 0 is that hourly network's flows).
 
+--device picks where the network, the repair and the merit-order screen run: cuda, cpu, or auto (default: cuda
+when present, else cpu). Always float64. The node LPs, the dynamic program and the labels stay on the CPU. Weights
+are initialised and batches drawn on the CPU, so a seed starts the same run on either device.
+
 Run from the repo root:
   venv/bin/python3 -m flowfirst.train_block --loss dp --tag e100
   venv/bin/python3 -m flowfirst.train_block --loss repair --tag e100
@@ -29,6 +33,7 @@ Run from the repo root:
 Writes flowfirst/runs/flowfirst-time-expanded-{dp,repair,repair-lagr}[-tag]/ with the same files as flowfirst/train.py.
 """
 import argparse
+import copy
 import csv
 import json
 import pickle
@@ -40,6 +45,7 @@ import numpy as np
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
+from devices import resolve_device_name
 from flowfirst.block import BlockLadder, BlockSystem
 from flowfirst.dataset import load_or_create, resolve_config
 from flowfirst.dispatch import BlockPipeline
@@ -92,6 +98,8 @@ def main():
     ap.add_argument("--epochs", type=int, default=250)
     ap.add_argument("--lr", type=float, default=5e-4)
     ap.add_argument("--batch-size", type=int, default=512, help="blocks per step (512 blocks = 2048 hours)")
+    ap.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"),
+                    help="auto: cuda when present, else cpu. cuda fails if there is no GPU.")
     ap.add_argument("--solver", default="gurobi", help="LP solver of the node LPs and of the BlockSystem")
     ap.add_argument("--copies", type=int, default=64, help="node-blocks per node-LP solve")
     ap.add_argument("--eval-every", type=int, default=1)
@@ -107,6 +115,7 @@ def main():
     ap.add_argument("--wandb-group", default=None)
     cli = ap.parse_args()
     cli.variant = VARIANT
+    cli.device = resolve_device_name(cli.device)
     if cli.lagrangian and cli.loss != "repair":
         raise SystemExit("--lagrangian goes with --loss repair")
     version = "dp" if cli.loss == "dp" else "repair-lagr" if cli.lagrangian else "repair"
@@ -149,17 +158,22 @@ def main():
     net = build_time_expanded({k: getattr(cli, k) for k in GNN_KEYS}, data, ds, X_train)
     if init_args:
         net.hourly.load_state_dict(torch.load(Path(cli.init_from) / cli.init_weights, map_location="cpu", weights_only=True))
+    net.to(cli.device)                                     # before the optimizer, after the CPU initialisation
     opt = torch.optim.Adam(net.parameters(), lr=cli.lr)
-    pipe = BlockPipeline(data, ramp_frac(ds), B, solver=cli.solver, copies=cli.copies)
+    grid = copy.copy(data)                                 # the pipeline works where its grid tensors are
+    for name in ("node_to_gen_mask", "lineflow_mask", "cost_vec"):
+        setattr(grid, name, getattr(data, name).to(cli.device))
+    pipe = BlockPipeline(grid, ramp_frac(ds), B, solver=cli.solver, copies=cli.copies)
     dp = RampDP.from_data(data, ramp_frac(ds))
     slow_names = ["_".join(ds.G[g]) for g in net.slow.tolist()]
-    mu = torch.full((len(KINDS),), cli.mu_init if cli.lagrangian else 0.0)
+    mu = torch.full((len(KINDS),), cli.mu_init if cli.lagrangian else 0.0, device=cli.device)
 
     # validation: the paper's pipeline, and the earlier DP pipeline on the same flows, on the valid split
     ladder = BlockLadder(BlockSystem.from_operational(ds, ds.ramp_limits(), B, solver=cli.solver), data)
     D_v = X_valid[:, :B * ds.num_n].numpy().reshape(-1, B, ds.num_n)
     apmax_v, u_v, Q_v, bind_v = bi["apmax"][valid], bi["u"][valid], Q[valid], bi["binding"][valid]
     scale_v = np.maximum(np.abs(Q_v), 1e-9)
+    X_train, X_valid = X_train.to(cli.device), X_valid.to(cli.device)
 
     def validate():
         net.eval()
@@ -167,8 +181,8 @@ def main():
             f0 = net(X_valid)[0]
             res = pipe(f0, *net.split(X_valid))
             dp_cost = dp_loss(dp, net, X_valid).numpy()
-        U = res["U"].numpy()
-        old = ladder.run_dp(D_v, apmax_v, u_v, f0.reshape(-1, f0.shape[-1]), dp)
+        U = res["U"].cpu().numpy()
+        old = ladder.run_dp(D_v, apmax_v, u_v, f0.cpu().reshape(-1, f0.shape[-1]), dp)
         total = lambda x, m: float(((x - Q_v)[m]).sum() / np.abs(Q_v[m]).sum())
         every = np.ones_like(bind_v)
         gap = (U - Q_v) / scale_v
@@ -196,7 +210,7 @@ def main():
                    "n_valid": int(valid.sum()), "n_params": n_params,
                    "slow_technologies": [list(ds.G[g]) for g in net.slow.tolist()]}, fh, indent=2)
     dev = next(net.parameters()).device
-    print(f"training on: {'CPU' if dev.type == 'cpu' else f'GPU ({dev})'}")
+    print("training on: " + ("CPU" if dev.type == "cpu" else f"GPU ({dev}, {torch.cuda.get_device_name(dev)})"))
     print(f"run dir: {run_dir}   params: {n_params}   train/valid blocks: {n_train}/{int(valid.sum())}   "
           f"ramp-limited: {slow_names}   version: {version}   init: {cli.init_from or 'random'}")
 
@@ -230,8 +244,8 @@ def main():
     t0 = time.time()
     for epoch in range(1, cli.epochs + 1):
         net.train()
-        sums, v_sum, count = {}, torch.zeros(len(KINDS)), 0
-        perm = torch.randperm(n_train, generator=shuffle_gen)
+        sums, v_sum, count = {}, torch.zeros(len(KINDS), device=cli.device), 0
+        perm = torch.randperm(n_train, generator=shuffle_gen).to(cli.device)
         for i in range(0, n_train, cli.batch_size):
             xb = X_train[perm[i:i + cli.batch_size]]
             opt.zero_grad()

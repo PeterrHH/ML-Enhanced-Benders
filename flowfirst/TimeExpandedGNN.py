@@ -40,10 +40,10 @@ def dp_loss(dp, net, X):
     """Per-block cost [K] of the best ramp-feasible dispatch given the network's flows (dp a
     flowfirst.rampdp.RampDP; over-supply and unserved demand charged at VOLL, as in the hourly loss).
     Where no ramp limit binds it is the hourly merit-order cost; its gradient in a flow is
-    lambda_from - lambda_to with the ramp-aware node prices of the program."""
-    D, cap, rho = net.split(X)
-    f = net(X)[0]
-    return dp(D - f @ net.data.lineflow_mask.T.to(f.dtype), cap, rho)["cost"]
+    lambda_from - lambda_to with the ramp-aware node prices of the program. The program runs on dp's device (the
+    CPU), wherever the network is; the gradient flows back across."""
+    D, cap, rho, f = (x.to(dp.cost.device) for x in (*net.split(X), net(X)[0]))
+    return dp(D - f @ net.data.lineflow_mask.T.to(f), cap, rho)["cost"]
 
 
 def build_time_expanded(a, data, block_set, X_train):

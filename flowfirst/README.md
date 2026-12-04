@@ -91,9 +91,36 @@ python -m flowfirst.train --variant flowfirst-gnn --config flowfirst/configs/con
     --epochs 250 --home-path $SCRATCH/<project> --device auto
 ```
 
-`--device auto` picks CUDA when the node has one and the CPU otherwise. Only
-the `flowfirst-gnn` variant runs on CUDA. For several jobs at once,
+`--device auto` picks CUDA when the node has one and the CPU otherwise. Of
+`train.py`'s variants, only `flowfirst-gnn` runs on CUDA. For several jobs at once,
 `PYTHON=python flowfirst/run_jobs.sh flowfirst/jobs/<file>.txt`.
+
+### Time-Expanded GNN (`train_block.py`): test locally, train on a CUDA node
+
+Test a small case on the laptop, which runs on the CPU:
+
+```
+venv/bin/python3 -m flowfirst.train_block --config flowfirst/configs/config-6node-blockhours.json \
+    --block-data data/ED_data_gen/GEP_block_data_N6_G22_L8_H876_B4_single.pkl \
+    --gnn-hidden 32 --gnn-rounds 4 --epochs 1 --tag smoke
+```
+
+Then run the same command on the cluster with `--device cuda` and the full number of epochs:
+
+```
+python -m flowfirst.train_block --config flowfirst/configs/config-6node-blockhours.json \
+    --block-data data/ED_data_gen/GEP_block_data_N6_G22_L8_H876_B4_single.pkl \
+    --gnn-hidden 32 --gnn-rounds 4 --epochs 100 --tag 6node-B4-h32r4-e100 \
+    --device cuda --runs-dir $SCRATCH/<project>/runs --wandb --wandb-mode offline
+```
+
+- **Device:** `--device cuda` stops with an error when the node has no GPU. The default, `auto`, would use the
+  CPU instead. The log's `training on:` line shows which one is used. Training is float64 on both.
+- **Data:** `*.pkl` is git-ignored, so copy the block set and its `_hourly.pkl` to the same paths on the cluster
+  (or generate them there). Run from the repo root.
+- **Solver:** the small node LPs and the validation need an LP solver on the CPU. Use `--solver highs` on a node
+  without a Gurobi licence.
+- **Afterwards:** copy the run folder back; checkpoints trained on CUDA load on a CPU.
 
 ## Running on Modal GPUs
 

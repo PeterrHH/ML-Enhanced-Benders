@@ -19,7 +19,7 @@ Every command takes the same root flags as `main.py`:
 | `--home-path $SCRATCH/<project>` | both roots at once: datasets under `<root>/data/`, runs under `<root>/outputs/FlowFirst/ED/N<nodes>_G<gens>/` |
 | `--data-root` / `--output-root` | the two roots separately |
 | `--runs-dir <path>` | overrides the run location completely |
-| `--device auto` | CUDA when the node has one, else CPU. **Only `flowfirst-gnn` runs on CUDA**; the MLP variants are CPU (or `mps`) |
+| `--device auto` | CUDA when the node has one, else CPU. In `train.py` **only `flowfirst-gnn` runs on CUDA**; the MLP variants are CPU (or `mps`). `train_block.py` (Time-Expanded GNN) also takes `--device`, see the cluster section of `flowfirst/README.md` |
 | `--tag <name>` | the run folder is `<variant>-<tag>`, with `-2`, `-3`, … if it exists |
 
 `PDL_HOME`, `DATA_ROOT` and `OUTPUT_ROOT` work as environment variables
