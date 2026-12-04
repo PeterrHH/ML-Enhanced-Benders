@@ -86,9 +86,9 @@ def parse_cli():
         "--ramp-block-hours", "--ramp_block_hours",
         dest="ramp_block_hours",
         type=int,
-        default=1,
-        help="Read the instances stage 1 built with --ramp-block-hours B (folder ..._H<h>_B<B>) "
-             "and solve them with ramping inside blocks of B hours. 1 (default): hourly "
+        default=None,
+        help="Default: the config's Benders_args.ramp_block_hours. Read the instances stage 1 built with --ramp-block-hours B (folder ..._H<h>_B<B>) "
+             "and solve them with ramping inside blocks of B hours. 1: hourly "
              "instances, no ramping, as before.",
     )
     parser.add_argument(
@@ -546,6 +546,8 @@ def main():
     data_root = roots["data_root"]
 
     RAMP_B = cli_args.ramp_block_hours
+    if RAMP_B is None:
+        RAMP_B = int(args["Benders_args"].get("ramp_block_hours") or 1)
     #! Ramping: --solve-only stops after the trajectories; without it the block harvest follows.
     BLOCKS = RAMP_B > 1 and not cli_args.solve_only
     DIR = resolve_instance_dir(args, data_root, cli_args.horizon, RAMP_B)

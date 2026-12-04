@@ -84,6 +84,8 @@ Points to the energy-system data in `inputs/` (demand, availability, generators,
 | `config-4node.json`, `config-5node.json`, `config-6node.json` | 4, 5, 6 nodes |
 | `config-6node-pdlmatch.json`, `config-12node-pdlmatch.json`, `config-20node.json` | 6, 12, 20 nodes |
 
+`Benders_args.ramp_block_hours` selects the approach: `1` is hourly without ramp limits, a larger value gives ramp limits inside blocks of that many hours. `gen_GEP/`, `flowfirst/train_block.py` and `gep_benders.py` all read it; `--ramp-block-hours` overrides it in `gen_GEP/` and `gep_benders.py`. `config.json` and `config-6node.json` ship with 4.
+
 | Section | Controls |
 |---|---|
 | `ED_args` | nodes, generators and lines of the dispatch problem; dataset generation; training repeats |
@@ -353,9 +355,9 @@ gen_GEP/solve_for_train.py          →  data/ED_data_gen/                      
 | | `--resolve` | block harvest: solve the instances again even if the trajectories file exists |
 
 ```bash
-# hourly (as before)
-python gen_GEP/create_GEP_for_training.py
-python gen_GEP/solve_for_train.py
+# hourly
+python gen_GEP/create_GEP_for_training.py --ramp-block-hours 1
+python gen_GEP/solve_for_train.py --ramp-block-hours 1
 
 # ramping: instances in 4-hour windows, then exact Benders with ramping
 python gen_GEP/create_GEP_for_training.py --horizon 876 --ramp-block-hours 4 -n 80

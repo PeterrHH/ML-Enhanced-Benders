@@ -2,25 +2,23 @@
 
 Reads one split of the block problem set (gen_GEP/solve_for_train.py --ramp-block-hours 4; default the test split),
 runs a flow network (a Time-Expanded GNN run of flowfirst/train_block.py, or an hourly flow-first network on the
-blocks' hours) through two block pipelines, and for every block compares against its exact labels
+blocks' hours) through the pipelines below, and for every block compares against its exact labels
 
   * level A:        the hourly pipeline on the same flows (merit-order fill and hourly prices, ramp rows
                     unchecked, so U may be infeasible)
-  * plan A dp:      the dynamic-programming pipeline (window step, per-node program, flow shrink, cut)
   * plan A repair:  the paper's pipeline (flowfirst/dispatch.py: per-hour and block-wide flow scaling, merit-order
                     screen, node LP where the screen breaks a ramp limit; cut = the better of the hourly and the
                     node prices, flowfirst.dispatch.pipeline_bound)
 
-reporting the cost gap (U - Q*)/Q*, the bound gap (Q* - L)/Q*, the cut-slope error, how each block
-finished and the time, split into the hard cases:
+reporting the cost gap (U - Q*)/Q*, the bound gap (Q* - L)/Q*, the cut-slope error and the time, split into the hard cases:
   binding       Q* > Q_free (the ramp rows change the optimum), bucketed by ramp impact (Q* - Q_free)/Q*
   violated      the hourly sorted dispatch breaks a ramp row (level A is infeasible)
   class         instance class of the manifest
 and a list of the worst blocks. The output keys are those of the earlier evaluation folders.
 
 Run from the repo root:
-  venv/bin/python3 flowfirst/eval_block_ladder.py --run-dir flowfirst/runs/flowfirst-spacetime-dp-e250 \
-      --weights model_best.pt --out flowfirst/runs/ramp-ladder-eval/dp-e250
+  venv/bin/python3 flowfirst/eval_block_ladder.py --run-dir flowfirst/runs/flowfirst-time-expanded-repair-h32r4-e100 \
+      --weights model_best.pt --out flowfirst/runs/ramp-ladder-eval/repair-h32r4-e100
 """
 import argparse
 import json
@@ -35,9 +33,7 @@ import torch
 sys.path.insert(0, os.getcwd())
 torch.set_default_dtype(torch.float64)
 
-from flowfirst.block import (BlockLadder, BlockSystem, RUNG_FILL, RUNG_R4, RUNG_SHRINK,  # noqa: E402
-                             block_inputs, network_flows)
-from flowfirst.rampdp import RampDP  # noqa: E402
+from flowfirst.block import BlockLadder, BlockSystem, block_inputs, network_flows  # noqa: E402
 from flowfirst.dataset import load_or_create  # noqa: E402
 from flowfirst.dispatch import BlockPipeline, pipeline_bound  # noqa: E402
 from flowfirst.fill import MeritOrderFill  # noqa: E402
@@ -68,13 +64,12 @@ slope_x, cls = bi["slope"][sel], bi["class"][sel]
 inst, start = bi["inst"][sel], bi["start_hour"][sel]
 
 run_args = json.load(open(os.path.join(a.run_dir, "args.json")))
-data, _ = load_or_create(run_args["config"])
 # A Time-Expanded GNN run (flowfirst/train_block.py) reads whole block rows; every other run is an hourly network
 # on the blocks' hours. Both give hourly flows [K*B, L].
 time_expanded = run_args["variant"] in VARIANTS
+data = ds if time_expanded else load_or_create(run_args["config"])[0]
 if a.polish_sweeps is None:
     a.polish_sweeps = 0 if time_expanded else 1
-MODE = "dp"
 if time_expanded:
     net = load_time_expanded(a.run_dir, data, ds, weights=a.weights)
 else:
@@ -95,9 +90,8 @@ os.makedirs(a.out, exist_ok=True)
 t0 = time.perf_counter()
 f = flows(a.polish_sweeps)
 t_net = time.perf_counter() - t0
-res = {MODE: BlockLadder(system, data).run_dp(D, apmax, u, f, RampDP.from_data(data, ramp_frac(ds)))}
-print(f"{MODE}: {res[MODE].stats['times']['total']:.1f}s", flush=True)
-a.modes = [MODE]
+ladder = BlockLadder(system, data)
+U_hourly, L_hourly, slopes_hourly = ladder.hourly(D, apmax, u, f)
 
 # the paper's pipeline on the same flows
 G = ds.num_g
@@ -107,7 +101,7 @@ tt = lambda z: torch.as_tensor(np.asarray(z, dtype=float))
 with torch.no_grad():
     rep = pipe(f.reshape(K, B, -1), tt(D), tt(apmax * u[:, None, :]), X_blocks[:, B * (N + G):])
 t_rep = time.perf_counter() - t0
-L_rep, slopes_rep, share_node_prices = pipeline_bound(system, BlockLadder(system, data).recovery, rep, D, apmax, u)
+L_rep, slopes_rep, share_node_prices = pipeline_bound(system, ladder.recovery, rep, D, apmax, u)
 t_rep_cut = time.perf_counter() - t0 - t_rep
 viol_rep = system.max_violation(rep["p"].numpy(), rep["f2"].numpy(), rep["md"].numpy(), D, apmax, u)
 print(f"repair: {t_rep:.1f}s (+ cut {t_rep_cut:.1f}s)", flush=True)
@@ -128,7 +122,6 @@ def stage(fl):
 
 
 stages = {"clip": stage(flows(0)), "polish": stage(f)}
-st = res[MODE].stats
 violated = ~stages["polish"][1]          # the hourly sorted dispatch broke a ramp row (or md bounds)
 
 scale = np.maximum(np.abs(Q), 1e-9)
@@ -142,17 +135,12 @@ def slope_err(sl):
     return np.abs(sl - slope_x).sum(1) / np.maximum(np.abs(slope_x).sum(1), slope_floor)
 
 
-def measures(U, L, slopes, rung=None):
-    out = dict(cost_gap=(U - Q) / scale, bound_gap=(Q - L) / scale, slope_err=slope_err(slopes))
-    if rung is not None:
-        out["rung"] = rung
-    return out
+def measures(U, L, slopes):
+    return dict(cost_gap=(U - Q) / scale, bound_gap=(Q - L) / scale, slope_err=slope_err(slopes))
 
 
-methods = {"level A": measures(st["U_hourly"], st["L_hourly"], st["slopes_hourly"])}
-for m in a.modes:
-    methods[f"plan A {m}"] = measures(res[m].U, res[m].L, res[m].slopes, res[m].rung)
-methods["plan A repair"] = measures(rep["U"].numpy(), L_rep, slopes_rep)
+methods = {"level A": measures(U_hourly, L_hourly, slopes_hourly),
+           "plan A repair": measures(rep["U"].numpy(), L_rep, slopes_rep)}
 
 buckets = [("non-binding", ~bind),
            ("binding, impact <= 0.1%", bind & (impact <= 1e-3)),
@@ -181,22 +169,9 @@ summary = dict(data=a.data, split=a.split, blocks=K, binding_share=float(bind.me
 for name, mask in buckets:
     entry = dict(n=int(mask.sum()))
     for meth, ms in methods.items():
-        entry[meth] = {k: stats(v, mask) for k, v in ms.items() if k != "rung"}
+        entry[meth] = {k: stats(v, mask) for k, v in ms.items()}
         entry[meth]["total_cost_gap"] = float(((ms["cost_gap"] * scale)[mask]).sum() / max(Q[mask].sum(), 1e-9))
-        if "rung" in ms:
-            entry[meth]["rung_share"] = {r: float((ms["rung"][mask] == v).mean()) if mask.any() else None
-                                         for r, v in (("fill", RUNG_FILL), ("R4", RUNG_R4), ("shrink", RUNG_SHRINK))}
     summary["buckets"][name] = entry
-for m in a.modes:
-    s = res[m].stats
-    summary[f"plan A {m}"] = dict(ladder_ms_per_block=1e3 * s["times"]["total"] / K,
-                                  times_s={k: float(v) for k, v in s["times"].items()},
-                                  n_r2=s["n_r2"], n_r3=s["n_r3"], n_r4=s["n_r4"],
-                                  share_dual_repaired=s["share_dual_repaired"],
-                                  max_rel_violation=s["max_rel_violation"],
-                                  md_added_share=float((res[m].md.sum((1, 2)) - st["md_hourly"]).sum()
-                                                       / max(st["md_hourly"].sum(), 1e-9)))
-
 summary["plan A repair"] = dict(ms_per_block=1e3 * t_rep / K, cut_ms_per_block=1e3 * t_rep_cut / K,
                                hours_scaled=float((rep["beta"] < 1).double().mean()),
                                blocks_k_scaled=float((rep["k"] < 1).double().mean()),
@@ -217,12 +192,6 @@ def pct(x, w=8):
 
 print(f"\n{K} {a.split} blocks: {100 * bind.mean():.2f}% binding ({int(bind.sum())}), "
       f"{100 * violated.mean():.2f}% violated by the hourly dispatch ({int(violated.sum())}); network {summary['network_ms_per_block']:.3f} ms/block")
-for m in a.modes:
-    s = summary[f"plan A {m}"]
-    print(f"plan A {m}: {s['ladder_ms_per_block']:.3f} ms/block, blocks with shrunk flows {s['n_r3']}, "
-          f"zero-flow fallback {s['n_r4']}, max violation {s['max_rel_violation']:.1e}, "
-          f"unmet demand added {100 * s['md_added_share']:.1f}%")
-
 s = summary["plan A repair"]
 print(f"plan A repair: {s['ms_per_block']:.3f} ms/block (+ cut {s['cut_ms_per_block']:.3f}), hours scaled "
       f"{100 * s['hours_scaled']:.2f}%, blocks scaled block-wide {100 * s['blocks_k_scaled']:.2f}%, node-blocks "
@@ -248,20 +217,14 @@ for name, _ in buckets:
     e = summary["buckets"][name]
     print(f"{name:30s} {e['n']:5d} " + " ".join(f"{pct(e[meth]['total_cost_gap'], 23)}" for meth in methods))
 
-print("\nhow each block finished (the program at the network's flows / zero-flow fallback / shrunk flows)")
-for name in ("non-binding", "binding (all)", "binding, > 5%", "violated", "all"):
-    e = summary["buckets"][name]
-    print(f"{name:30s} " + "   ".join(f"{m}: " + " ".join(pct(e[f'plan A {m}']['rung_share'][r], 6) for r in ('fill', 'R4', 'shrink'))
-                                       for m in a.modes))
-
-m0 = f"plan A {a.modes[0]}"
+m0 = "plan A repair"
 cg = methods[m0]["cost_gap"]
 for title, mask in (("all blocks", np.ones(K, dtype=bool)), ("binding blocks", bind)):
     print(f"\nworst {a.worst} {title} by {m0} cost gap")
-    print(f"{'inst':>4s} {'class':16s} {'hour':>5s} {'bind':>5s} {'impact':>8s} {'viol':>5s} {'rung':>4s} "
+    print(f"{'inst':>4s} {'class':16s} {'hour':>5s} {'bind':>5s} {'impact':>8s} {'viol':>5s} "
           f"{'cost gap':>9s} {'bound gap':>9s} {'slope err':>9s} {'lvlA cost':>9s} {'Q*':>10s}")
     for k in np.flatnonzero(mask)[np.argsort(-cg[mask])][:a.worst]:
         print(f"{inst[k]:4d} {cls[k]:16s} {start[k]:5d} {str(bool(bind[k])):>5s} {pct(impact[k], 7)} {str(bool(violated[k])):>5s} "
-              f"{methods[m0]['rung'][k]:4d} {pct(cg[k], 8)} {pct(methods[m0]['bound_gap'][k], 8)} "
+              f"{pct(cg[k], 8)} {pct(methods[m0]['bound_gap'][k], 8)} "
               f"{pct(methods[m0]['slope_err'][k], 8)} {pct(methods['level A']['cost_gap'][k], 8)} {Q[k]:10.3f}")
 print(f"\nsaved {a.out}/summary_{a.split}.json and blocks_{a.split}.npz")

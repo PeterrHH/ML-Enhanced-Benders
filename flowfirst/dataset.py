@@ -58,6 +58,14 @@ def dataset_path(args, data_root=None):
     return under_root(os.path.join("data", "flowfirst", name), data_root)
 
 
+#: Configs merged into configs/ (2026-12-04), which saved runs still name: the config that replaced each, and the
+#: data the old one loaded, so those runs keep reading exactly that data.
+MERGED_CONFIGS = {
+    "config-3node-blockhours.json": ("config.json", "data/ED_data_gen/GEP_block_data_N3_G6_L3_H876_B4_single_hourly.pkl"),
+    "config-6node-blockhours.json": ("config-6node.json", "data/ED_data_gen/GEP_block_data_N6_G22_L8_H876_B4_single_hourly.pkl"),
+}
+
+
 def apply_cost_overrides(inputs, overrides):
     """Return inputs with the variable cost replaced for the listed generators."""
     if not overrides:
@@ -75,10 +83,14 @@ def resolve_config(args_path):
 
     Run directories from before the configs moved into their own folder store
     a path next to the package, sometimes absolute, so `load_run` would fail
-    on every saved run without this.
+    on every saved run without this. Configs in MERGED_CONFIGS resolve to the one that replaced them.
     """
     path = Path(args_path)
-    return path if path.exists() else CONFIG_DIR / path.name
+    if path.exists():
+        return path
+    if path.name in MERGED_CONFIGS:
+        return REPO_ROOT / "configs" / MERGED_CONFIGS[path.name][0]
+    return CONFIG_DIR / path.name
 
 
 def load_or_create(args_path=DEFAULT_CONFIG, seed=0, data_root=None):
@@ -93,6 +105,9 @@ def load_or_create(args_path=DEFAULT_CONFIG, seed=0, data_root=None):
     """
     with open(resolve_config(args_path)) as f:
         args = json.load(f)
+    name = Path(args_path).name
+    if name in MERGED_CONFIGS and not Path(args_path).exists():
+        args["ED_args"]["direct_data_path"], args["device"] = MERGED_CONFIGS[name][1], "cpu"
     if args["ED_args"].get("use_direct_data"):
         raw = args["ED_args"]["direct_data_path"]
         direct = Path(under_root(raw, data_root) if data_root else raw)

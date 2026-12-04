@@ -250,27 +250,30 @@ parser.add_argument(
     "--ramp-block-hours", "--ramp_block_hours",
     dest="ramp_block_hours",
     type=int,
-    default=1,
-    help="Build instances for ramping inside blocks of this many hours: hours are drawn "
+    default=None,
+    help="Default: the config's Benders_args.ramp_block_hours. "
+         "Build instances for ramping inside blocks of this many hours: hours are drawn "
          "as whole windows of consecutive hours, one per ramping block, and demand and "
-         "availability noise is drawn once per window. 1 (default) draws single hours, "
-         "as before. The horizon must be a multiple of it, e.g. 216 for 4, 6 or 8.",
+         "availability noise is drawn once per window. 1 draws single hours, "
+         "without ramping. The horizon must be a multiple of it, e.g. 216 for 4, 6 or 8.",
 )
 cli_args = parser.parse_args()
 
 N_INSTANCES = cli_args.n_instances
 HORIZON     = cli_args.horizon
 MASTER_SEED = cli_args.seed
+with open(under_repo(cli_args.config), "r") as file:
+    args = json.load(file)
 RAMP_B      = cli_args.ramp_block_hours
+if RAMP_B is None:
+    RAMP_B = int(args["Benders_args"].get("ramp_block_hours") or 1)
 if RAMP_B < 1:
     raise SystemExit(f"--ramp-block-hours must be at least 1, got {RAMP_B}.")
 if HORIZON % RAMP_B:
     _near = max(RAMP_B, (HORIZON // RAMP_B) * RAMP_B)
     raise SystemExit(f"--horizon {HORIZON} is not a multiple of --ramp-block-hours {RAMP_B}; "
-                     f"use e.g. --horizon {_near} (216 works for blocks of 4, 6 and 8).")
-
-with open(under_repo(cli_args.config), "r") as file:
-    args = json.load(file)
+                     f"use e.g. --horizon {_near} (216 works for blocks of 4, 6 and 8), "
+                     f"or --ramp-block-hours 1 for hourly instances.")
 
 roots = resolve_roots(args, cli_args)
 data_root = roots["data_root"]

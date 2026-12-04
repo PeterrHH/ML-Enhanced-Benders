@@ -15,15 +15,12 @@ sys.path.insert(0, os.getcwd())
 torch.set_default_dtype(torch.float64)
 
 from flowfirst.block import BlockLadder, BlockSystem  # noqa: E402
-from flowfirst.dataset import load_or_create  # noqa: E402
 from flowfirst.dispatch import BlockPipeline, NodeLP, pipeline_bound  # noqa: E402
-from flowfirst.rampdp import RampDP  # noqa: E402
 from flowfirst.TimeExpandedGNN import build_time_expanded, ramp_frac  # noqa: E402
 from flowfirst.train import line_bounds  # noqa: E402
 import solver_backend as sb  # noqa: E402
 
 BLOCKS = "data/ED_data_gen/GEP_block_data_N3_G6_L3_H876_B4_single.pkl"
-CONFIG = "flowfirst/configs/config-3node-blockhours.json"
 GNN = {"gnn_hidden": 32, "gnn_rounds": 3, "gnn_no_id_embed": False, "gnn_layernorm": False, "gnn_antisym": False}
 
 
@@ -31,8 +28,7 @@ GNN = {"gnn_hidden": 32, "gnn_rounds": 3, "gnn_no_id_embed": False, "gnn_layerno
 def setting():
     if not os.path.exists(BLOCKS):
         pytest.skip(f"{BLOCKS} not built")
-    data, _ = load_or_create(CONFIG)
-    ds = pickle.load(open(BLOCKS, "rb"))
+    data = ds = pickle.load(open(BLOCKS, "rb"))                  # the block set holds the grid too
     B, N, G, L = ds.ramp_block_hours_, ds.num_n, ds.num_g, ds.num_l
     idx = np.arange(1500)
     X = ds.X[idx]
@@ -81,8 +77,7 @@ def test_random_flows_end_feasible(setting):
 
 
 def test_screen_and_node_lp_are_the_node_optimum(setting):
-    """The screen + node LP cost equals solving every node-block by LP and the exact node program (one
-    traditional unit per node on 3 nodes)."""
+    """The screen + node LP cost equals solving every node-block by LP."""
     s = setting
     res = s["pipe"](s["f_rand"], s["D"], s["cap"], s["rho"])
     r = res["r"].detach()
@@ -94,9 +89,6 @@ def test_screen_and_node_lp_are_the_node_optimum(setting):
     finally:
         disp.screen = screen
     assert torch.allclose(all_lp["U"], res["U"], rtol=1e-10)
-    dp = RampDP.from_data(s["data"], ramp_frac(s["ds"]))
-    out = dp(torch.clamp(r, min=0), s["cap"], s["rho"], s["D"], hard=True)
-    assert out["ok"].all() and torch.allclose(out["cost"], res["U"], rtol=1e-10)
 
 
 def test_cost_gradient_is_the_price_difference(setting):

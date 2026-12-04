@@ -1,40 +1,35 @@
 """Train the Time-Expanded GNN on the ramping block set (paper Section 13.4).
 
-Unsupervised, like the hourly flow-first runs. The network predicts line flows only. --loss picks the training
-signal; the three versions of the experiment are
+Unsupervised, like the hourly flow-first runs. The network predicts line flows only. Two versions:
 
-  --loss dp                    the dynamic-programming loss: cost of the best ramp-feasible dispatch given the raw
-                               flows (flowfirst/rampdp.py), gradient = the program's node prices. The baseline.
-  --loss repair                eq. (51) without the Lagrangian terms: U_b(f2), the block cost of the repaired
-                               flows (flowfirst/repair.py Steps 2-3, then flowfirst/dispatch.py: merit-order screen,
-                               node LP where the screen breaks a ramp limit), gradient = the node prices, carried
-                               through the repair by autograd.
-  --loss repair --lagrangian   eq. (51) in full: U_b(f2) + sum_k (mu_k v_bk + kappa/2 v_bk^2), k in {imp, exp, ramp},
-                               v_imp and v_exp at the flows before Step 2, v_ramp after it (eq. 52). mu starts at
-                               --mu-init and after every epoch moves by dual ascent, mu_k <- max(0, mu_k + kappa v_k),
-                               v_k the epoch's mean violation per block in MW (eq. 53).
+  default        eq. (51) without the Lagrangian terms: U_b(f2), the block cost of the repaired flows
+                 (flowfirst/repair.py Steps 2-3, then flowfirst/dispatch.py: merit-order screen, node LP where the
+                 screen breaks a ramp limit), gradient = the node prices, carried through the repair by autograd.
+  --lagrangian   eq. (51) in full: U_b(f2) + sum_k (mu_k v_bk + kappa/2 v_bk^2), k in {imp, exp, ramp},
+                 v_imp and v_exp at the flows before Step 2, v_ramp after it (eq. 52). mu starts at
+                 --mu-init and after every epoch moves by dual ascent, mu_k <- max(0, mu_k + kappa v_k),
+                 v_k the epoch's mean violation per block in MW (eq. 53).
 
 Validation runs the paper's pipeline (repair + screen + node LP) on the valid split every evaluation, for every
-version, and also the earlier dynamic-programming pipeline (BlockLadder.run_dp) on the same flows for reference.
-The labels are only read there. model_best.pt is the epoch with the lowest val/gap_total, sum(U - Q*) / sum(Q*)
+version. The labels are only read there. model_best.pt is the epoch with the lowest val/gap_total, sum(U - Q*) / sum(Q*)
 of the paper's pipeline.
 
 Weights start at random. --init-from a flowfirst-gnn run instead loads its weights into the
 per-hour part (the cross-hour connections start at zero, so epoch 0 is that hourly network's flows).
 
 --device picks where the network, the repair and the merit-order screen run: cuda, cpu, or auto (default: cuda
-when present, else cpu). Always float64. The node LPs, the dynamic program and the labels stay on the CPU. Weights
+when present, else cpu). Always float64. The node LPs and the labels stay on the CPU. Weights
 are initialised and batches drawn on the CPU, so a seed starts the same run on either device.
 
 Run from the repo root:
-  venv/bin/python3 -m flowfirst.train_block --loss dp --tag e100
-  venv/bin/python3 -m flowfirst.train_block --loss repair --tag e100
-  venv/bin/python3 -m flowfirst.train_block --loss repair --lagrangian --tag e100
-Writes flowfirst/runs/flowfirst-time-expanded-{dp,repair,repair-lagr}[-tag]/ with the same files as flowfirst/train.py.
+  venv/bin/python3 -m flowfirst.train_block --tag e100
+  venv/bin/python3 -m flowfirst.train_block --lagrangian --tag e100
+Writes flowfirst/runs/flowfirst-time-expanded-{repair,repair-lagr}[-tag]/ with the same files as flowfirst/train.py.
 """
 import argparse
 import copy
 import csv
+import glob
 import json
 import pickle
 import sys
@@ -46,28 +41,29 @@ import torch
 from torch.utils.tensorboard import SummaryWriter
 
 from devices import resolve_device_name
-from flowfirst.block import BlockLadder, BlockSystem
-from flowfirst.dataset import load_or_create, resolve_config
+from flowfirst.dataset import resolve_config
 from flowfirst.dispatch import BlockPipeline
-from flowfirst.rampdp import RampDP
-from flowfirst.TimeExpandedGNN import VARIANT, build_time_expanded, dp_loss, ramp_frac
+from flowfirst.TimeExpandedGNN import VARIANT, build_time_expanded, ramp_frac
 from flowfirst.train import RUNS_DIR, Tee, init_wandb, make_run_dir
-from networks import line_bounds
+from paths import resolve_roots, topology_tag, under_root
 
 torch.set_default_dtype(torch.float64)
 GNN_KEYS = ("gnn_hidden", "gnn_rounds", "gnn_no_id_embed", "gnn_layernorm", "gnn_antisym")
 KINDS = ("imp", "exp", "ramp")
 
 
-def system_differences(data, ds):
-    """Grid quantities on which `data` (where the network, repair and dispatch read the grid) and the block set
-    `ds` (labels and validation) differ; empty when they describe one system."""
-    as_np = lambda x: np.asarray(x.detach().cpu() if torch.is_tensor(x) else x, dtype=float)
-    (lb_d, ub_d), (lb_s, ub_s) = line_bounds(data), line_bounds(ds)
-    pairs = {"variable costs": (data.cost_vec, ds.cost_vec), "VOLL": (data.pVOLL, ds.pVOLL),
-             "generator nodes": (data.node_to_gen_mask, ds.node_to_gen_mask),
-             "lines": (data.lineflow_mask, ds.lineflow_mask), "import limits": (lb_d, lb_s), "export limits": (ub_d, ub_s)}
-    return [k for k, (x, y) in pairs.items() if as_np(x).shape != as_np(y).shape or not np.allclose(as_np(x), as_np(y))]
+def find_block_data(args):
+    """The block set gen_GEP/solve_for_train.py built for a config: its system and its ramp_block_hours."""
+    B = int(args["Benders_args"].get("ramp_block_hours") or 1)
+    if B == 1:
+        raise SystemExit("The config's ramp_block_hours is 1 (hourly). This trainer needs blocks: set it above 1, or "
+                         "train an hourly network with flowfirst.train or main.py.")
+    stem = under_root(f"data/ED_data_gen/GEP_block_data_{topology_tag(args)}_H*_B{B}_*.pkl", resolve_roots(args)["data_root"])
+    found = sorted(f for f in glob.glob(stem) if not f.endswith("_hourly.pkl"))
+    if len(found) != 1:
+        raise SystemExit(f"{'No' if not found else 'Several'} block sets match {stem}"
+                         + "".join(f"\n  {f}" for f in found) + "\nBuild it with gen_GEP/, or pass --block-data.")
+    return found[0]
 
 
 def violations(res):
@@ -77,14 +73,11 @@ def violations(res):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--block-data", default="data/ED_data_gen/GEP_block_data_N3_G6_L3_H876_B4_single.pkl")
-    ap.add_argument("--config", default="flowfirst/configs/config-3node-blockhours.json",
-                    help="flow-first config of the same system, for the merit-order fill and the hourly GNN")
-    ap.add_argument("--system-data", default=None,
-                    help="pickle the grid (costs, VOLL, line limits, topology) is read from, e.g. the block set's "
-                         "_hourly.pkl; default: the --config's direct_data_path. Only the grid is read from it.")
-    ap.add_argument("--loss", choices=("repair", "dp"), default="repair")
-    ap.add_argument("--lagrangian", action="store_true", help="add the augmented-Lagrangian terms (--loss repair)")
+    ap.add_argument("--config", default="configs/config.json",
+                    help="run config: its system and ramp_block_hours pick the block set; also the wandb settings")
+    ap.add_argument("--block-data", default=None, help="block set to train on; default: the one built for --config")
+    ap.add_argument("--system-data", default=None, help="ignored: the block set holds the grid. Kept for older job scripts.")
+    ap.add_argument("--lagrangian", action="store_true", help="add the augmented-Lagrangian terms")
     ap.add_argument("--kappa", type=float, default=1e-2,
                     help="weight of the quadratic term and step of the dual ascent, per MW of violation")
     ap.add_argument("--mu-init", type=float, default=0.0, help="starting price of one MW of violation, every kind")
@@ -100,7 +93,7 @@ def main():
     ap.add_argument("--batch-size", type=int, default=512, help="blocks per step (512 blocks = 2048 hours)")
     ap.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"),
                     help="auto: cuda when present, else cpu. cuda fails if there is no GPU.")
-    ap.add_argument("--solver", default="gurobi", help="LP solver of the node LPs and of the BlockSystem")
+    ap.add_argument("--solver", default="gurobi", help="LP solver of the node LPs")
     ap.add_argument("--copies", type=int, default=64, help="node-blocks per node-LP solve")
     ap.add_argument("--eval-every", type=int, default=1)
     ap.add_argument("--log-every", type=int, default=10)
@@ -116,22 +109,12 @@ def main():
     cli = ap.parse_args()
     cli.variant = VARIANT
     cli.device = resolve_device_name(cli.device)
-    if cli.lagrangian and cli.loss != "repair":
-        raise SystemExit("--lagrangian goes with --loss repair")
-    version = "dp" if cli.loss == "dp" else "repair-lagr" if cli.lagrangian else "repair"
+    version = "repair-lagr" if cli.lagrangian else "repair"
 
-    if cli.system_data:
-        with open(cli.system_data, "rb") as fh:
-            data = pickle.load(fh)
-        with open(resolve_config(cli.config)) as fh:
-            args = json.load(fh)                           # only its wandb settings are read
-    else:
-        data, args = load_or_create(cli.config)
+    with open(resolve_config(cli.config)) as fh:
+        args = json.load(fh)
+    cli.block_data = cli.block_data or find_block_data(args)
     ds = pickle.load(open(cli.block_data, "rb"))           # GEPOperationalProblemSet after set_ramping(B)
-    differ = system_differences(data, ds)
-    if differ:
-        raise SystemExit(f"{cli.system_data or cli.config} and {cli.block_data} describe different systems "
-                         f"({', '.join(differ)} differ); pass a grid file of the block set's system.")
     bi, B = ds.block_info, ds.ramp_block_hours_
     X, Q = ds.X, ds.opt_targets["obj"].numpy()
     split = bi["split"]
@@ -155,38 +138,31 @@ def main():
             raise SystemExit("--gnn-hidden / --gnn-rounds must match the --init-from run")
 
     torch.manual_seed(cli.seed)
-    net = build_time_expanded({k: getattr(cli, k) for k in GNN_KEYS}, data, ds, X_train)
+    net = build_time_expanded({k: getattr(cli, k) for k in GNN_KEYS}, ds, ds, X_train)
     if init_args:
         net.hourly.load_state_dict(torch.load(Path(cli.init_from) / cli.init_weights, map_location="cpu", weights_only=True))
     net.to(cli.device)                                     # before the optimizer, after the CPU initialisation
     opt = torch.optim.Adam(net.parameters(), lr=cli.lr)
-    grid = copy.copy(data)                                 # the pipeline works where its grid tensors are
+    grid = copy.copy(ds)                                 # the pipeline works where its grid tensors are
     for name in ("node_to_gen_mask", "lineflow_mask", "cost_vec"):
-        setattr(grid, name, getattr(data, name).to(cli.device))
+        setattr(grid, name, getattr(ds, name).to(cli.device))
     pipe = BlockPipeline(grid, ramp_frac(ds), B, solver=cli.solver, copies=cli.copies)
-    dp = RampDP.from_data(data, ramp_frac(ds))
     slow_names = ["_".join(ds.G[g]) for g in net.slow.tolist()]
     mu = torch.full((len(KINDS),), cli.mu_init if cli.lagrangian else 0.0, device=cli.device)
 
-    # validation: the paper's pipeline, and the earlier DP pipeline on the same flows, on the valid split
-    ladder = BlockLadder(BlockSystem.from_operational(ds, ds.ramp_limits(), B, solver=cli.solver), data)
-    D_v = X_valid[:, :B * ds.num_n].numpy().reshape(-1, B, ds.num_n)
-    apmax_v, u_v, Q_v, bind_v = bi["apmax"][valid], bi["u"][valid], Q[valid], bi["binding"][valid]
+    # validation: the paper's pipeline on the valid split
+    Q_v, bind_v = Q[valid], bi["binding"][valid]
     scale_v = np.maximum(np.abs(Q_v), 1e-9)
     X_train, X_valid = X_train.to(cli.device), X_valid.to(cli.device)
 
     def validate():
         net.eval()
         with torch.no_grad():
-            f0 = net(X_valid)[0]
-            res = pipe(f0, *net.split(X_valid))
-            dp_cost = dp_loss(dp, net, X_valid).numpy()
+            res = pipe(net(X_valid)[0], *net.split(X_valid))
         U = res["U"].cpu().numpy()
-        old = ladder.run_dp(D_v, apmax_v, u_v, f0.cpu().reshape(-1, f0.shape[-1]), dp)
         total = lambda x, m: float(((x - Q_v)[m]).sum() / np.abs(Q_v[m]).sum())
         every = np.ones_like(bind_v)
         gap = (U - Q_v) / scale_v
-        v = violations(res).mean(dim=0).tolist()
         k = res["k"]
         return {"val/gap_total": total(U, every), "val/gap_total_binding": total(U, bind_v),
                 "val/gap_total_nonbinding": total(U, ~bind_v), "val/gap_mean": float(gap.mean()),
@@ -195,9 +171,7 @@ def main():
                 "val/blocks_k_scaled": float((k < 1).double().mean()),
                 "val/k_min": float(k.min()),
                 "val/node_lp_share": float(res["lp"].double().mean()),
-                **{f"val/v_{n}": x for n, x in zip(KINDS, v, strict=True)},
-                "val/dp_pipeline_gap_total": total(old.U, every), "val/dp_pipeline_gap_total_binding": total(old.U, bind_v),
-                "val/dp_loss_gap_total": total(dp_cost, every)}
+                "val/v_ramp": float(res["v_ramp"].mean())}
 
     run_dir = make_run_dir(Path(cli.runs_dir or RUNS_DIR), f"{VARIANT}-{version}", cli.tag)
     sys.stdout = Tee(run_dir / "train.log")
@@ -235,9 +209,9 @@ def main():
                     if cli.lagrangian else "")
             print(f"epoch {epoch:4d} | train {train}{lagr} | val gap total {row['val/gap_total']:.5f} "
                   f"(binding {row['val/gap_total_binding']:.4f}) mean {row['val/gap_mean']:.4f} | "
-                  f"dp pipeline {row['val/dp_pipeline_gap_total']:.5f} | hours scaled {row['val/hours_scaled']:.4f}, "
+                  f"hours scaled {row['val/hours_scaled']:.4f}, "
                   f"blocks k<1 {row['val/blocks_k_scaled']:.4f}, node LP {row['val/node_lp_share']:.4f} | "
-                  "v MW " + " ".join(f"{n} {row[f'val/v_{n}']:.2f}" for n in KINDS), flush=True)
+                  f"v MW ramp {row['val/v_ramp']:.2f}", flush=True)
 
     log(0, {}, True)
     shuffle_gen = torch.Generator().manual_seed(cli.seed)
@@ -249,20 +223,16 @@ def main():
         for i in range(0, n_train, cli.batch_size):
             xb = X_train[perm[i:i + cli.batch_size]]
             opt.zero_grad()
-            if cli.loss == "dp":
-                loss = dp_loss(dp, net, xb).mean()
-                parts = {"loss/train_total": loss}
-            else:
-                res = pipe(net(xb)[0], *net.split(xb))
-                v = violations(res)
-                lagr = (v @ mu + 0.5 * cli.kappa * (v ** 2).sum(dim=1)) if cli.lagrangian else torch.zeros_like(res["cost"])
-                loss = (res["cost"] + lagr).mean()
-                parts = {"loss/train_total": loss, "loss/train_cost": res["U"].mean(), "loss/train_lagrangian": lagr.mean(),
-                         **{f"train/v_{n}": x for n, x in zip(KINDS, v.mean(dim=0), strict=True)},
-                         "train/node_lp_share": res["lp"].double().mean(),
-                         "train/hours_scaled": (res["beta"] < 1).double().mean(),
-                         "train/blocks_k_scaled": (res["k"] < 1).double().mean()}
-                v_sum += v.detach().sum(dim=0)
+            res = pipe(net(xb)[0], *net.split(xb))
+            v = violations(res)
+            lagr = (v @ mu + 0.5 * cli.kappa * (v ** 2).sum(dim=1)) if cli.lagrangian else torch.zeros_like(res["cost"])
+            loss = (res["cost"] + lagr).mean()
+            parts = {"loss/train_total": loss, "loss/train_cost": res["U"].mean(), "loss/train_lagrangian": lagr.mean(),
+                     "train/v_ramp": res["v_ramp"].mean(),
+                     "train/node_lp_share": res["lp"].double().mean(),
+                     "train/hours_scaled": (res["beta"] < 1).double().mean(),
+                     "train/blocks_k_scaled": (res["k"] < 1).double().mean()}
+            v_sum += v.detach().sum(dim=0)
             loss.backward()
             opt.step()
             for name, x in parts.items():

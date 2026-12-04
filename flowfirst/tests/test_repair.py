@@ -12,22 +12,19 @@ import torch
 sys.path.insert(0, os.getcwd())
 torch.set_default_dtype(torch.float64)
 
-from flowfirst.dataset import load_or_create  # noqa: E402
 from flowfirst.dispatch import NodeDispatch  # noqa: E402
 from flowfirst.repair import FlowRepair  # noqa: E402
 from flowfirst.TimeExpandedGNN import ramp_frac  # noqa: E402
 from flowfirst.train import line_bounds  # noqa: E402
 
 BLOCKS = "data/ED_data_gen/GEP_block_data_N3_G6_L3_H876_B4_single.pkl"
-CONFIG = "flowfirst/configs/config-3node-blockhours.json"
 
 
 @pytest.fixture(scope="module")
 def setting():
     if not os.path.exists(BLOCKS):
         pytest.skip(f"{BLOCKS} not built")
-    data, _ = load_or_create(CONFIG)
-    ds = pickle.load(open(BLOCKS, "rb"))
+    data = ds = pickle.load(open(BLOCKS, "rb"))                  # the block set holds the grid too
     B, N, G, L = ds.ramp_block_hours_, ds.num_n, ds.num_g, ds.num_l
     X = ds.X[:2000]
     D, cap, rho = X[:, :B * N].reshape(-1, B, N), X[:, B * N:B * (N + G)].reshape(-1, B, G), X[:, B * (N + G):]

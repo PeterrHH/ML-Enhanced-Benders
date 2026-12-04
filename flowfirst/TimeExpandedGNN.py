@@ -8,9 +8,6 @@ ramp edges between consecutive hours of each ramp-limited technology); it predic
     network may carry (runs saved before the rename say "flowfirst-spacetime").
 
   * `ramp_frac`: ramp limit as a share of unit size per technology (below 1: ramp-limited).
-  * `dp_loss`: the cost of the best ramp-feasible dispatch given the network's flows (flowfirst/rampdp.py),
-    with the node prices as its gradient in the flows. The baseline loss until the screen + node LP
-    replaces it.
   * `build_time_expanded` / `load_time_expanded`: build the network from a run's args.json, and rebuild a
     trained run against a block set or a GEP instance (gep_benders.py), checking it was trained on
     the same system.
@@ -34,16 +31,6 @@ VARIANTS = (VARIANT, "flowfirst-spacetime")      # the second: runs saved before
 def ramp_frac(block_set):
     """Ramp limit as a share of unit size per technology [G]; below 1 means ramp-limited."""
     return torch.tensor([float(block_set.pRamping[g]) for g in block_set.G])
-
-
-def dp_loss(dp, net, X):
-    """Per-block cost [K] of the best ramp-feasible dispatch given the network's flows (dp a
-    flowfirst.rampdp.RampDP; over-supply and unserved demand charged at VOLL, as in the hourly loss).
-    Where no ramp limit binds it is the hourly merit-order cost; its gradient in a flow is
-    lambda_from - lambda_to with the ramp-aware node prices of the program. The program runs on dp's device (the
-    CPU), wherever the network is; the gradient flows back across."""
-    D, cap, rho, f = (x.to(dp.cost.device) for x in (*net.split(X), net(X)[0]))
-    return dp(D - f @ net.data.lineflow_mask.T.to(f), cap, rho)["cost"]
 
 
 def build_time_expanded(a, data, block_set, X_train):

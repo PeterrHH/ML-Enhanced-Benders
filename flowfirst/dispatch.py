@@ -15,7 +15,7 @@ With the flows fixed every node only covers its residual r_{n,t} = D_{n,t} - imp
 value U_b and the gradient lambda in the residual (`block_cost`): by the envelope theorem dU_n/dr_{n,t} =
 lambda_{n,t}, and autograd carries it through r = D - imp(f2), f2 = k* beta_t f0 and the sigmoid to the weights.
 
-`pipeline_bound` turns a pipeline result into a cut, as BlockLadder.run_dp does: the better per block of the
+`pipeline_bound` turns a pipeline result into a cut: the better per block of the
 hourly equilibrium prices of the repaired flows and the node prices, each with ramp multipliers by ramp_ascent.
 
 Shapes: D, r [K, B, N]; cap = A U i [K, B, G]; rho = R U i [K, G]; f [K, B, L]. nu_up / nu_dn [K, B-1, G], row j

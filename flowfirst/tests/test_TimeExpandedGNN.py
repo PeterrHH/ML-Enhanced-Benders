@@ -13,15 +13,12 @@ import torch
 sys.path.insert(0, os.getcwd())
 torch.set_default_dtype(torch.float64)
 
-from flowfirst.dataset import load_or_create  # noqa: E402
 from flowfirst.fill import MeritOrderFill  # noqa: E402
-from flowfirst.rampdp import RampDP  # noqa: E402
-from flowfirst.TimeExpandedGNN import (VARIANT, VARIANTS, build_time_expanded, dp_loss, load_time_expanded,  # noqa: E402
+from flowfirst.TimeExpandedGNN import (VARIANT, VARIANTS, build_time_expanded, load_time_expanded,  # noqa: E402
                                        ramp_frac, time_expanded_dispatch)
 from networks import FlowFirstGNN  # noqa: E402
 
 BLOCKS = "data/ED_data_gen/GEP_block_data_N3_G6_L3_H876_B4_single.pkl"
-CONFIG = "flowfirst/configs/config-3node-blockhours.json"
 GNN = {"gnn_hidden": 32, "gnn_rounds": 3, "gnn_no_id_embed": False, "gnn_layernorm": False, "gnn_antisym": False}
 
 
@@ -29,8 +26,7 @@ GNN = {"gnn_hidden": 32, "gnn_rounds": 3, "gnn_no_id_embed": False, "gnn_layerno
 def setting():
     if not os.path.exists(BLOCKS):
         pytest.skip(f"{BLOCKS} not built")
-    data, _ = load_or_create(CONFIG)
-    ds = pickle.load(open(BLOCKS, "rb"))
+    data = ds = pickle.load(open(BLOCKS, "rb"))                  # the block set holds the grid too
     torch.manual_seed(0)
     idx = torch.randperm(ds.X.shape[0])[:64]
     return dict(data=data, ds=ds, X=ds.X[idx], idx=idx.numpy())
@@ -65,15 +61,6 @@ def test_starts_as_the_hourly_gnn(setting):
         f_st = net(X)[0]
         f_h = hourly(net.hours(D, cap))[2]
     assert torch.equal(f_st.reshape(-1, data.num_l), f_h)
-
-
-def test_cross_hour_connections_learn(setting):
-    """The block loss reaches the technology-to-node update and the hour embedding, which start at zero."""
-    data, ds, X = setting["data"], setting["ds"], setting["X"]
-    net = build_time_expanded(GNN, data, ds, X)
-    dp_loss(RampDP.from_data(data, ramp_frac(ds)), net, X).mean().backward()
-    assert net.tech_to_node[0][-1].weight.grad.abs().sum() > 0
-    assert net.hour_emb.grad.abs().sum() > 0
 
 
 def test_load_and_flows(setting, tmp_path):

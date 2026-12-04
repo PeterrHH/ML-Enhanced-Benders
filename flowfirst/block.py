@@ -1,4 +1,4 @@
-"""Ramping blocks for the flow-first surrogate: the block LP, its dual bound, and the current block pipeline.
+"""Ramping blocks for the flow-first surrogate: the block LP, its dual bound, and the hourly reference.
 
 With ramping the subproblem unit is a block of B hours. This module works on a batch of K blocks,
 each with its own investment u_k (a dataset row, or every block of one sample at one investment):
@@ -9,28 +9,18 @@ each with its own investment u_k (a dataset row, or every block of one sample at
     `max_violation` to check a dispatch against every row.
   * `BlockLadder.window_scaling`: per hour, shrink the flows until every node's net import lies in
     [-capacity, demand], so each node has a non-empty generation window.
-  * `BlockLadder.run_dp`: the pipeline the dynamic-programming network was trained and evaluated with:
-    window_scaling, then flowfirst/rampdp.py's per-node program, a block-wide flow shrink where it finds
-    no ramp-feasible dispatch, and the better of two dual points for the cut. It stays as the baseline
-    until the closed-form repair and the screen + node LP replace it.
+  * `BlockLadder.hourly`: the hourly pipeline on the same flows, a reference without ramp limits.
 
 Shapes: D [K, B, N] demand; apmax [K, B, G] = A * UnitCap (capacity per unit built);
 u [K, G]; cap = apmax * u; rho = R_g * u [K, G] the ramp room. Prices are positive (the
 economic nodal price); nu_up / nu_dn [K, B-1, G] are >= 0, row j being the edge from hour
 j-1 to hour j of the block. Costs are unweighted (pWeight is applied by the Benders code).
 """
-import time
-from dataclasses import dataclass, field
-
 import numpy as np
 import torch
 
 import solver_backend as sb
 from gep_problem import ramp_block_rows
-
-# how run_dp finished a block: the program at the network's flows, the last-resort zero flows, or shrunk flows
-# (the values match the evaluation files written before the old ladder was removed)
-RUNG_FILL, RUNG_R4, RUNG_SHRINK = 1, 4, 5
 
 
 def _np(x):
@@ -231,25 +221,8 @@ def network_flows(net, data, X, polish_sweeps=1):
     return f
 
 
-@dataclass
-class BlockResult:
-    """Per-block output of run_dp. Arrays are [K, B, .] per hour, [K, B-1, G] per ramp row."""
-    p: np.ndarray
-    f: np.ndarray
-    md: np.ndarray
-    lam: np.ndarray
-    nu_up: np.ndarray
-    nu_dn: np.ndarray
-    U: np.ndarray            # [K] cost of the dispatch, an upper bound on Q_b
-    L: np.ndarray            # [K] dual objective at u, a lower bound on Q_b
-    slopes: np.ndarray       # [K, G] cut slope in u; the cut is theta_b >= L + slopes @ (u' - u)
-    rung: np.ndarray         # [K] RUNG_* the block ended on
-    broken: np.ndarray       # [K, N] node-blocks with no ramp-feasible dispatch at the network's flows
-    stats: dict = field(default_factory=dict)
-
-
 class BlockLadder:
-    """The current block pipeline on top of a BlockSystem.
+    """The window step and the hourly reference pipeline on top of a BlockSystem.
 
     Args:
         system: the BlockSystem (costs, matrices, ramp limits, block length).
@@ -305,114 +278,17 @@ class BlockLadder:
         alpha = ratio.min(dim=1).values.clamp(max=1.0)
         return alpha, f * alpha[:, None]
 
-    def run_dp(self, D, apmax, u, f, dp, shrink_steps=20, tol=1e-6):
-        """The dynamic-programming pipeline on K blocks, with no LP. D [K, B, N], apmax [K, B, G], u [K, G];
-        f [K*B, L] hourly flows; dp a flowfirst.rampdp.RampDP of the same network.
-
-          windows  window_scaling, so every node-hour has a non-empty generation window
-          dp       every node's best ramp-feasible dispatch over the block at these flows (unserved demand
-                   kept in [0, D]), exact for at most one ramp-limited unit per node
-          shrink   blocks where a node has none: the block's flows times the largest alpha in [0, 1] (to
-                   shrink_steps halvings) at which every node has one; alpha = 0 always works (each node an
-                   island with r = D: every ramp-limited unit at 0 is a valid path)
-          check    every row checked; a violation (numerical only) falls back to zero flows
-          cut      the better of two dual points: the hourly prices from the flows, and the program's
-                   prices; each with ramp multipliers by ramp_ascent
-
-        stats also holds the hourly pipeline on the same flows (merit-order fill and hourly prices, ramp
-        rows unchecked) as U_hourly, L_hourly, slopes_hourly, for reference.
-        """
-        t_start = time.perf_counter()
-        s = self.sys
-        B, N, G, L = s.B, s.N, s.G, s.L
-        K = D.shape[0]
-        u = np.asarray(u, dtype=float)
-        rho = s.rho(u)
-        cap = apmax * u[:, None, :]
-        times = {}
-        A = self.data.lineflow_mask
-        tt = lambda z: torch.as_tensor(np.asarray(z, dtype=float))
-        D_k, cap_k, rho_k = tt(D), tt(cap), tt(rho)
-
-        t0 = time.perf_counter()
-        D_t, cap_t = D_k.reshape(K * B, N), cap_k.reshape(K * B, G)
-        X = torch.cat([D_t, cap_t], dim=1)
-        f0 = torch.as_tensor(f, dtype=D_t.dtype)
-        alpha_r1, f1 = self.window_scaling(D_t, cap_t, f0)
-        r1_changed = (f1 != f0).any(dim=1)
-        r1_hours, r1_blocks = int(r1_changed.sum()), int(r1_changed.reshape(K, B).any(dim=1).sum())
-        times["r1"] = time.perf_counter() - t0
-
-        # for reference: the hourly fill and prices on the flows (may break ramp rows)
+    def hourly(self, D, apmax, u, f):
+        """The hourly pipeline on K blocks' flows f [K*B, L]: window_scaling, the merit-order fill and the hourly
+        prices, ramp rows unchecked. Returns U [K] (may break ramp rows), L [K] and slopes [K, G]."""
+        s, (K, B, N) = self.sys, D.shape
+        X = block_inputs(D, apmax, u)
+        D_t, cap_t = X[:, :N], X[:, N:]
+        _, f1 = self.window_scaling(D_t, cap_t, f)
         with torch.no_grad():
-            p_h, md_h, _ = self.fill(D_t, cap_t, f1)
-            lam_hourly = _np(self.recovery.prices(X, f1)).reshape(K, B, N)
-        p_h, md_h = _np(p_h).reshape(K, B, G), _np(md_h).reshape(K, B, N)
-        zero = np.zeros((K, B - 1, G))
-        U_hourly = (p_h @ s.V).sum(1) + s.voll * np.abs(md_h).sum((1, 2))
-        L_hourly, slopes_hourly = s.dual_bound(lam_hourly, zero, zero, D, apmax, u)
-
-        t0 = time.perf_counter()
-        fk = f1.reshape(K, B, L)
-        imp = fk @ A.T.to(fk.dtype)                                          # [K, B, N]
-        with torch.no_grad():
-            out = dp(D_k - imp, cap_k, rho_k, D_k, hard=True)
-        p, md = out["p"].clone(), out["md"].clone()
-        broken = ~out["node_ok"].numpy()
-        rung = np.full(K, RUNG_FILL)
-        times["dp"] = time.perf_counter() - t0
-
-        t0 = time.perf_counter()
-        bad = torch.nonzero(~out["ok"]).flatten()
-        alpha = torch.ones(K, dtype=fk.dtype)
-        if len(bad):
-            Db, cb, rb, ib = D_k[bad], cap_k[bad], rho_k[bad], imp[bad]
-            ok_at = lambda a: dp(Db - a[:, None, None] * ib, cb, rb, Db, hard=True)
-            lo, hi = torch.zeros(len(bad), dtype=fk.dtype), torch.ones(len(bad), dtype=fk.dtype)
-            with torch.no_grad():
-                if not bool(ok_at(lo)["ok"].all()):
-                    raise RuntimeError("node-block programs infeasible with zero flows; this contradicts Lemma 1")
-                for _ in range(shrink_steps):
-                    mid = 0.5 * (lo + hi)
-                    good = ok_at(mid)["ok"]
-                    lo, hi = torch.where(good, mid, lo), torch.where(good, hi, mid)
-                res = ok_at(lo)
-            p[bad], md[bad], alpha[bad] = res["p"], res["md"], lo
-            rung[bad.numpy()] = RUNG_SHRINK
-        ff = (fk * alpha[:, None, None]).numpy()
-        times["shrink"] = time.perf_counter() - t0
-
-        t0 = time.perf_counter()
-        p, md = p.numpy(), md.numpy()
-        viol = s.max_violation(p, ff, md, D, apmax, u)
-        bad4 = np.flatnonzero(viol > tol)
-        if len(bad4):
-            with torch.no_grad():
-                z = dp(D_k[bad4], cap_k[bad4], rho_k[bad4], D_k[bad4], hard=True)
-            p[bad4], md[bad4], ff[bad4] = z["p"].numpy(), z["md"].numpy(), 0.0
-            rung[bad4] = RUNG_R4
-            viol = s.max_violation(p, ff, md, D, apmax, u)
-        times["r4"] = time.perf_counter() - t0
-
-        t0 = time.perf_counter()
-        U = (p @ s.V).sum(1) + s.voll * md.sum((1, 2))
-        f_fin = torch.as_tensor(ff)
-        lam_flows = _np(self.recovery.prices(X, f_fin.reshape(K * B, L))).reshape(K, B, N)
-        lam_dp = dp.prices(D_k - f_fin @ A.T.to(f_fin.dtype), cap_k, rho_k, D_k).numpy()
-        cands = []
-        for lam_c in (lam_flows, lam_dp):
-            nu_u, nu_d = s.ramp_ascent(lam_c, zero.copy(), zero.copy(), apmax, u)
-            Lc, sc = s.dual_bound(lam_c, nu_u, nu_d, D, apmax, u)
-            cands.append((Lc, sc, lam_c, nu_u, nu_d))
-        pick = cands[1][0] > cands[0][0]                                    # True: the program's prices
-        sel = lambda i: np.where(pick.reshape((-1,) + (1,) * (cands[0][i].ndim - 1)), cands[1][i], cands[0][i])
-        Lb, slopes, lam_out, nu_up_out, nu_dn_out = (sel(i) for i in range(5))
-        times["dual"] = time.perf_counter() - t0
-        times["total"] = time.perf_counter() - t_start
-        stats = dict(times=times, n_node_blocks=K * N, n_r2=0, n_r3=int(len(bad)), n_r4=int(len(bad4)),
-                     n_shrink=int(len(bad)), alpha_shrink=alpha[bad].tolist() if len(bad) else [],
-                     alpha_r1_min=float(alpha_r1.min()), n_hours_scaled=int((alpha_r1 < 1).sum()), n_hours_r1=r1_hours,
-                     n_blocks_r1=r1_blocks, max_rel_violation=float(viol.max()), share_dual_repaired=float(pick.mean()),
-                     L_hourly_ascent=cands[0][0], U_hourly=U_hourly, L_hourly=L_hourly,
-                     slopes_hourly=slopes_hourly, md_hourly=md_h.sum((1, 2)))
-        return BlockResult(p, ff, md, lam_out, nu_up_out, nu_dn_out, U, Lb, slopes, rung, broken, stats)
+            p, md, _ = self.fill(D_t, cap_t, f1)
+            lam = _np(self.recovery.prices(X, f1)).reshape(K, B, N)
+        U = (_np(p).reshape(K, B, -1) @ s.V).sum(1) + s.voll * np.abs(_np(md)).reshape(K, -1).sum(1)
+        zero = np.zeros((K, B - 1, s.G))
+        L, slopes = s.dual_bound(lam, zero, zero, D, apmax, u)
+        return U, L, slopes
