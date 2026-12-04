@@ -195,6 +195,8 @@ def main():
         json.dump({**vars(cli), "version": version, "block_hours": B, "n_train": n_train,
                    "n_valid": int(valid.sum()), "n_params": n_params,
                    "slow_technologies": [list(ds.G[g]) for g in net.slow.tolist()]}, fh, indent=2)
+    dev = next(net.parameters()).device
+    print(f"training on: {'CPU' if dev.type == 'cpu' else f'GPU ({dev})'}")
     print(f"run dir: {run_dir}   params: {n_params}   train/valid blocks: {n_train}/{int(valid.sum())}   "
           f"ramp-limited: {slow_names}   version: {version}   init: {cli.init_from or 'random'}")
 
