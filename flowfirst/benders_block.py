@@ -14,7 +14,9 @@ the hour's merit-order cost) runs between the network and the repair. It is not 
 flows the network leaves just short of a binding line limit onto it, which matters most in hours that shed load
 (every MW short costs VOLL). The repair still runs after it, so both bounds stay valid.
 
-Costs are unweighted here; gep_benders multiplies by pWeight. Everything runs on the CPU in float64. With
+Costs are unweighted here; gep_benders multiplies by pWeight. Everything runs in float64. `device` (gep_benders
+--device) places the network, the polish, the repair, the merit-order screen and the hourly price recovery; the
+node LPs and the rest of the cut (numpy) always run on the CPU, and their inputs and outputs cross over. With
 net_dtype=torch.float32 only the network's layers run in float32: it standardizes its inputs and squashes its
 output into the line limits in float64, so the repair, the dispatch and the cut, and with them the validity of
 both bounds, do not change.
@@ -68,13 +70,14 @@ class BlockSurrogate:
         net_dtype: precision of the network's layers (see the module docstring).
         polish_sweeps: hourly line-polish sweeps between the network and the repair (0: the Section 13 pipeline).
         price_tol: congestion tolerance of the hourly price recovery, one of the cut's two price sets.
+        device: where the tensor stages run ("cpu" or "cuda"); see the module docstring.
 
     Fails if the run was trained for another block length, other ramp-limited technologies, or another system
     (costs, VOLL, line limits, topology), or if `data` and `gep` disagree on the system.
     """
 
     def __init__(self, run_dir, data, gep, weights="model_best.pt", solver="gurobi", gurobi_env=None,
-                 net_dtype=torch.float64, polish_sweeps=0, price_tol=1e-2, copies=64):
+                 net_dtype=torch.float64, polish_sweeps=0, price_tol=1e-2, copies=64, device="cpu"):
         a = json.load(open(Path(run_dir) / "args.json"))
         B = int(gep.ramp_block_hours_)
         if int(a["block_hours"]) != B:
@@ -86,12 +89,16 @@ class BlockSurrogate:
                              f"this run's ramp rates make {slow} ramp-limited.")
         self.system = BlockSystem.from_gep(gep, B, solver)
         self._check_same_system(data)
-        self.net = load_time_expanded(run_dir, data, gep, weights=weights)
+        self.device = torch.device(device)
+        grid = copy.copy(data)                  # the pipeline, polish and price recovery work where these tensors are
+        for name in ("node_to_gen_mask", "lineflow_mask", "cost_vec"):
+            setattr(grid, name, getattr(data, name).to(self.device))
+        self.net = load_time_expanded(run_dir, data, gep, weights=weights, device=self.device)
         if net_dtype != torch.float64:
             self.net = cast_layers(self.net, net_dtype)
-        self.pipe = BlockPipeline(data, frac, B, solver=solver, copies=copies, gurobi_env=gurobi_env)
-        self.recovery = DualRecovery(data, tol=price_tol)
-        self.polish, self.polish_sweeps = Polish(data), int(polish_sweeps)
+        self.pipe = BlockPipeline(grid, frac, B, solver=solver, copies=copies, gurobi_env=gurobi_env)
+        self.recovery = DualRecovery(grid, tol=price_tol)
+        self.polish, self.polish_sweeps = Polish(grid), int(polish_sweeps)
         self.name, self.weights, self.net_dtype, self.B = Path(run_dir).name, weights, net_dtype, B
 
     def _check_same_system(self, data):
@@ -115,28 +122,37 @@ class BlockSurrogate:
         K = D.shape[0]
         u = np.asarray(u, dtype=float)
         cap = apmax * u[:, None, :]
-        X = torch.as_tensor(np.concatenate([D.reshape(K, -1), cap.reshape(K, -1), self.system.rho(u)], axis=1))
-        Dt, capt, rhot = self.net.split(X)
         t = {}
+        #! On a GPU the kernels run asynchronously: wait for them before reading the clock, or a stage's time would
+        #! land in whichever later stage first copies a result back to the CPU.
+        sync = torch.cuda.synchronize if self.device.type == "cuda" else (lambda: None)
         with torch.no_grad():
             t0 = time.perf_counter()
+            X = torch.as_tensor(np.concatenate([D.reshape(K, -1), cap.reshape(K, -1), self.system.rho(u)], axis=1),
+                                dtype=torch.get_default_dtype(), device=self.device)
+            Dt, capt, rhot = self.net.split(X)
             f0 = self.net(X)[0]
-            t["network"] = time.perf_counter() - t0
+            sync()
+            t["network"] = time.perf_counter() - t0          # with the copy of the blocks to the device
             t0 = time.perf_counter()
             if self.polish_sweeps:
                 f0 = self.polish(self.net.hours(Dt, capt), f0.reshape(K * self.B, -1),
                                  self.polish_sweeps)[0].reshape(f0.shape)
+            sync()
             t["polish"] = time.perf_counter() - t0
             t0 = time.perf_counter()
             rep = self.pipe.repair(f0, Dt, capt, rhot)
+            sync()
             t["repair"] = time.perf_counter() - t0
             t0 = time.perf_counter()
             out = self.pipe.dispatch(Dt - rep["imp2"], Dt, capt, rhot)
+            sync()
             t["dispatch"] = time.perf_counter() - t0
             t0 = time.perf_counter()
             L, slopes, node_prices = pipeline_bound(self.system, self.recovery, {**rep, **out}, D, apmax, u)
+            sync()
             t["cut"] = time.perf_counter() - t0
-        share = lambda x: float(x.double().mean())
+        share = lambda x: float(x.sum()) / x.numel()          # boolean masks; no float64 cast
         stats = {"hours_scaled": share(rep["beta"] < 1), "blocks_scaled": share(rep["k"] < 1),
                  "node_lp_share": share(out["lp"]), "node_price_share": node_prices}
-        return dict(U=out["U"].numpy(), L=L, slopes=slopes, lam=out["lam"].numpy(), times=t, stats=stats)
+        return dict(U=out["U"].cpu().numpy(), L=L, slopes=slopes, lam=out["lam"].cpu().numpy(), times=t, stats=stats)

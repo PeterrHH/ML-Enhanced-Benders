@@ -2591,12 +2591,12 @@ if __name__ == "__main__":
                                         else benders_args.get("flowfirst_polish_sweeps", 0))
                     block_surrogate = BlockSurrogate(primal_net_directory, operational_data, gep_data,
                                                      weights=flowfirst_weights, solver=SOLVER, net_dtype=net_dtype,
-                                                     polish_sweeps=polish_sweeps,
+                                                     polish_sweeps=polish_sweeps, device=BENDERS_DEVICE,
                                                      gurobi_env=get_shared_env() if SOLVER == "gurobi" else None)
                     primal_net = dual_net = None
                     print(f"[block surrogate] {block_surrogate.name}/{flowfirst_weights}, blocks of {RAMP_B} h, "
                           f"network layers in {str(net_dtype).split('.')[-1]}, {polish_sweeps} polish sweep(s), "
-                          f"on cpu (--device is not used); "
+                          f"network, repair, screen and hourly prices on {BENDERS_DEVICE} (node LPs and cut on cpu); "
                           f"surrogate upper bounds {'count' if benders_args.get('surrogate_ub') else 'do not count'} "
                           f"toward the best upper bound"
                           + ("; audit on (exact solves alongside, not timed)" if benders_args.get("surrogate_audit") else ""),

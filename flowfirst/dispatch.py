@@ -201,8 +201,8 @@ def pipeline_bound(system, recovery, res, D, apmax, u):
     K, B, N = D.shape
     G = apmax.shape[2]
     f2 = res["f2"].detach()
-    X = torch.cat([torch.as_tensor(D, dtype=f2.dtype).reshape(K * B, N),
-                   torch.as_tensor(apmax * u[:, None, :], dtype=f2.dtype).reshape(K * B, G)], dim=1)
+    X = torch.cat([torch.as_tensor(D, dtype=f2.dtype, device=f2.device).reshape(K * B, N),
+                   torch.as_tensor(apmax * u[:, None, :], dtype=f2.dtype, device=f2.device).reshape(K * B, G)], dim=1)
     lam_h = recovery.prices(X, f2.reshape(K * B, -1)).detach().cpu().numpy().reshape(K, B, N)
     zero = np.zeros((K, B - 1, G))
     cands = []
