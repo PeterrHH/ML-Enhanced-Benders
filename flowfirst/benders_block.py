@@ -90,10 +90,16 @@ class BlockSurrogate:
         self.system = BlockSystem.from_gep(gep, B, solver)
         self._check_same_system(data)
         self.device = torch.device(device)
-        grid = copy.copy(data)                  # the pipeline, polish and price recovery work where these tensors are
-        for name in ("node_to_gen_mask", "lineflow_mask", "cost_vec"):
-            setattr(grid, name, getattr(data, name).to(self.device))
-        self.net = load_time_expanded(run_dir, data, gep, weights=weights, device=self.device)
+        #! The operational data's tensors are in the dtype of the device in its config: float32 when that resolves
+        #! to cuda (devices.DEVICE_DTYPES), so a pickle built on the cluster is float32. The pipeline is float64:
+        #! cast every floating tensor of a copy (a no-op for float64 data), then move what the stages read.
+        grid = copy.copy(data)
+        for name, value in vars(data).items():
+            if torch.is_tensor(value) and value.is_floating_point():
+                setattr(grid, name, value.to(torch.float64))
+        self.net = load_time_expanded(run_dir, grid, gep, weights=weights, device=self.device)
+        for name in ("node_to_gen_mask", "lineflow_mask", "cost_vec"):   # the pipeline, polish and price recovery
+            setattr(grid, name, getattr(grid, name).to(self.device))     # work where these tensors are
         if net_dtype != torch.float64:
             self.net = cast_layers(self.net, net_dtype)
         self.pipe = BlockPipeline(grid, frac, B, solver=solver, copies=copies, gurobi_env=gurobi_env)
@@ -129,7 +135,7 @@ class BlockSurrogate:
         with torch.no_grad():
             t0 = time.perf_counter()
             X = torch.as_tensor(np.concatenate([D.reshape(K, -1), cap.reshape(K, -1), self.system.rho(u)], axis=1),
-                                dtype=torch.get_default_dtype(), device=self.device)
+                                dtype=torch.float64, device=self.device)
             Dt, capt, rhot = self.net.split(X)
             f0 = self.net(X)[0]
             sync()
