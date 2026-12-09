@@ -2185,6 +2185,22 @@ if __name__ == "__main__":
              "and cut stay float64, so both bounds stay valid. Benders_args.block_net_float32.",
     )
     parser.add_argument(
+        "--cut-prices", "--cut_prices",
+        dest="cut_prices", choices=["both", "dispatch"], default=None,
+        help="Prices the block surrogate builds its cuts from. 'both' (default): the better per block of the "
+             "repaired flows' hourly prices and the dispatch's prices. 'dispatch': the dispatch's prices alone "
+             "(merit-order fill, node LP duals). Benders_args.cut_prices.",
+    )
+    parser.add_argument(
+        "--step-price", "--step_price",
+        dest="step_price", choices=["upper", "matched"], default=None,
+        help="Price of a node the merit-order fill leaves exactly on a step (a unit just full), where any price "
+             "between that unit's cost and the next one's is optimal. 'upper' (default): the next unit's cost. "
+             "'matched': the one closest to the neighbours' prices, which shrinks the line term of the bound; "
+             "meant for use with --flowfirst-polish-sweeps, which leaves flows on such steps. "
+             "Benders_args.step_price.",
+    )
+    parser.add_argument(
         "--surrogate-ub", "--surrogate_ub",
         dest="surrogate_ub", action="store_true", default=None,
         help="Let the block surrogate's upper bounds (the cost of a feasible dispatch) count toward the best "
@@ -2589,13 +2605,17 @@ if __name__ == "__main__":
                     #! The paper's pipeline has no polish: off unless asked for (the hourly runs default to 1).
                     polish_sweeps = int(args_cli.flowfirst_polish_sweeps if args_cli.flowfirst_polish_sweeps is not None
                                         else benders_args.get("flowfirst_polish_sweeps", 0))
+                    cut_prices = args_cli.cut_prices or benders_args.get("cut_prices", "both")
+                    step_price = args_cli.step_price or benders_args.get("step_price", "upper")
                     block_surrogate = BlockSurrogate(primal_net_directory, operational_data, gep_data,
                                                      weights=flowfirst_weights, solver=SOLVER, net_dtype=net_dtype,
                                                      polish_sweeps=polish_sweeps, device=BENDERS_DEVICE,
+                                                     cut_prices=cut_prices, step_price=step_price,
                                                      gurobi_env=get_shared_env() if SOLVER == "gurobi" else None)
                     primal_net = dual_net = None
                     print(f"[block surrogate] {block_surrogate.name}/{flowfirst_weights}, blocks of {RAMP_B} h, "
                           f"network layers in {str(net_dtype).split('.')[-1]}, {polish_sweeps} polish sweep(s), "
+                          f"cut prices: {cut_prices}, price on a step: {step_price}, "
                           f"network, repair, screen and hourly prices on {BENDERS_DEVICE} (node LPs and cut on cpu); "
                           f"surrogate upper bounds {'count' if benders_args.get('surrogate_ub') else 'do not count'} "
                           f"toward the best upper bound"
@@ -2720,6 +2740,8 @@ if __name__ == "__main__":
                     "surrogate_weights": block_surrogate.weights,
                     "surrogate_net_dtype": str(block_surrogate.net_dtype).split(".")[-1],
                     "surrogate_polish_sweeps": block_surrogate.polish_sweeps,
+                    "surrogate_cut_prices": block_surrogate.cut_prices,
+                    "surrogate_step_price": block_surrogate.step_price,
                     "surrogate_ub": solver_kwargs["surrogate_ub"],
                     #! Paid once when the surrogate is built, outside wall_time and total_time.
                     "surrogate_warm_up_time": block_surrogate.warm_up_time,

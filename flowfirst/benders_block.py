@@ -30,7 +30,7 @@ import numpy as np
 import torch
 
 from flowfirst.block import BlockSystem, _np
-from flowfirst.dispatch import BlockPipeline, pipeline_bound
+from flowfirst.dispatch import CUT_PRICES, STEP_PRICES, BlockPipeline, pipeline_bound
 from flowfirst.dual import DualRecovery, Polish
 from flowfirst.TimeExpandedGNN import VARIANTS, load_time_expanded, ramp_frac
 from networks import line_bounds
@@ -70,6 +70,10 @@ class BlockSurrogate:
         net_dtype: precision of the network's layers (see the module docstring).
         polish_sweeps: hourly line-polish sweeps between the network and the repair (0: the Section 13 pipeline).
         price_tol: congestion tolerance of the hourly price recovery, one of the cut's two price sets.
+        cut_prices: "both" (default) keeps the better of the two price sets per block; "dispatch" builds the cut
+            from the dispatch's prices alone (merit-order fill, node LP duals). See flowfirst.dispatch.pipeline_bound.
+        step_price: "upper" (default) or "matched": the price of a fill node whose residual sits on a merit-order
+            step. "matched" is meant for use with the polish, which leaves flows on such steps.
         device: where the tensor stages run ("cpu" or "cuda"); see the module docstring.
         warm_up: do the one-off setup (node LP builds, device initialization) now; see `warm_up`.
 
@@ -78,7 +82,8 @@ class BlockSurrogate:
     """
 
     def __init__(self, run_dir, data, gep, weights="model_best.pt", solver="gurobi", gurobi_env=None,
-                 net_dtype=torch.float64, polish_sweeps=0, price_tol=1e-2, copies=64, device="cpu", warm_up=True):
+                 net_dtype=torch.float64, polish_sweeps=0, price_tol=1e-2, copies=64, device="cpu", warm_up=True,
+                 cut_prices="both", step_price="upper"):
         a = json.load(open(Path(run_dir) / "args.json"))
         B = int(gep.ramp_block_hours_)
         if int(a["block_hours"]) != B:
@@ -106,6 +111,10 @@ class BlockSurrogate:
         self.pipe = BlockPipeline(grid, frac, B, solver=solver, copies=copies, gurobi_env=gurobi_env)
         self.recovery = DualRecovery(grid, tol=price_tol)
         self.polish, self.polish_sweeps = Polish(grid), int(polish_sweeps)
+        if cut_prices not in CUT_PRICES or step_price not in STEP_PRICES:
+            raise ValueError(f"cut_prices must be one of {CUT_PRICES} and step_price one of {STEP_PRICES}, "
+                             f"got {cut_prices!r} and {step_price!r}")
+        self.cut_prices, self.step_price = cut_prices, step_price
         self.name, self.weights, self.net_dtype, self.B = Path(run_dir).name, weights, net_dtype, B
         self.warm_up_time, self.warm_up_node_lps = (self.warm_up() if warm_up else (0.0, 0))
 
@@ -168,7 +177,8 @@ class BlockSurrogate:
             sync()
             t["dispatch"] = time.perf_counter() - t0
             t0 = time.perf_counter()
-            L, slopes, node_prices = pipeline_bound(self.system, self.recovery, {**rep, **out}, D, apmax, u)
+            L, slopes, node_prices = pipeline_bound(self.system, self.recovery, {**rep, **out}, D, apmax, u,
+                                                    prices=self.cut_prices, step_price=self.step_price)
             sync()
             t["cut"] = time.perf_counter() - t0
         share = lambda x: float(x.sum()) / x.numel()          # boolean masks; no float64 cast

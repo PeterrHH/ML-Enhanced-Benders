@@ -85,6 +85,74 @@ def test_polish_closes_the_cost_gap(setting):
     assert polished <= 1e-5 and polished < plain
 
 
+@pytest.fixture(scope="module")
+def dispatch_only(setting):
+    """Surrogates that build the cut from the dispatch's prices alone: plain, and polished with each step price."""
+    from flowfirst.benders_block import BlockSurrogate
+    ed, gep = setting["ed"], setting["gep"]
+    return {"plain": BlockSurrogate(RUN, ed, gep, cut_prices="dispatch"),
+            "polish_upper": BlockSurrogate(RUN, ed, gep, polish_sweeps=1, cut_prices="dispatch"),
+            "polish_matched": BlockSurrogate(RUN, ed, gep, polish_sweeps=1, cut_prices="dispatch",
+                                             step_price="matched")}
+
+
+@pytest.mark.parametrize("which", ["plain", "polish_upper", "polish_matched"])
+def test_dispatch_price_cuts_are_valid(setting, dispatch_only, which):
+    """With the dispatch's prices alone, L <= Q* on every block and each block's cut stays below Q* at the other
+    investments, with or without the polish and for both step prices."""
+    from flowfirst.block import sample_blocks
+    sur, s = dispatch_only[which], setting["struct"]
+    plans = investments(np.random.default_rng(1), n=3)
+    exact = {tuple(u): sur.system.exact(*sample_blocks(s, u))["Q"] for u in plans}
+    for u in plans:
+        D, ap, uk = sample_blocks(s, u)
+        out = sur(D, ap, uk)
+        Q = exact[tuple(u)]
+        assert (out["L"] <= Q + 1e-7 * np.maximum(1.0, Q)).all() and out["stats"]["node_price_share"] == 1.0
+        for v in plans:
+            cut = out["L"] + (out["slopes"] * (v - u)[None, :]).sum(axis=1)
+            assert (cut <= exact[tuple(v)] + 1e-7 * np.maximum(1.0, exact[tuple(v)])).all()
+
+
+def test_matched_step_price_only_raises_the_bound(setting, dispatch_only):
+    """After the polish, the matched step price gives a bound at least as high as the upper price on every block,
+    and a much higher total (the upper price puts VOLL next to lines with room on these samples)."""
+    from flowfirst.block import sample_blocks
+    D, ap, uk = sample_blocks(setting["struct"], U_OPT)
+    up, mt = dispatch_only["polish_upper"](D, ap, uk), dispatch_only["polish_matched"](D, ap, uk)
+    assert np.allclose(up["U"], mt["U"])
+    assert (mt["L"] >= up["L"] - 1e-9 * np.maximum(1.0, np.abs(up["L"]))).all()
+    assert mt["L"].sum() > up["L"].sum()
+
+
+def test_ramp_step_cannot_raise_the_dispatch_bound(setting):
+    """The dispatch's own nu is already the best for its prices: raising it by coordinate ascent changes nothing,
+    which is why prices='dispatch' skips that step."""
+    from flowfirst.block import sample_blocks
+    from flowfirst.dispatch import pipeline_bound
+    sur = setting["plain"]
+    for u in investments(np.random.default_rng(2), n=3):
+        D, ap, uk = sample_blocks(setting["struct"], u)
+        K = D.shape[0]
+        cap = ap * uk[:, None, :]
+        with torch.no_grad():
+            X = torch.as_tensor(np.concatenate([D.reshape(K, -1), cap.reshape(K, -1), sur.system.rho(uk)], axis=1))
+            Dt, capt, rhot = sur.net.split(X)
+            rep = sur.pipe.repair(sur.net(X)[0], Dt, capt, rhot)
+            out = sur.pipe.dispatch(Dt - rep["imp2"], Dt, capt, rhot)
+        L, _, _ = pipeline_bound(sur.system, sur.recovery, {**rep, **out}, D, ap, uk, prices="dispatch")
+        lam, nu_u, nu_d = (out[k].numpy() for k in ("lam", "nu_up", "nu_dn"))
+        nu_u, nu_d = sur.system.ramp_ascent(lam, nu_u.copy(), nu_d.copy(), ap, uk)
+        L_asc, _ = sur.system.dual_bound(lam, nu_u, nu_d, D, ap, uk)
+        assert np.allclose(L, L_asc, rtol=1e-9, atol=1e-7)
+
+
+def test_bad_cut_options_are_refused(setting):
+    from flowfirst.benders_block import BlockSurrogate
+    with pytest.raises(ValueError, match="cut_prices"):
+        BlockSurrogate(RUN, setting["ed"], setting["gep"], cut_prices="flows", warm_up=False)
+
+
 def test_benders_cuts_are_the_surrogate_cuts(setting):
     """solve_subproblems on an inexact iteration: the totals are pWeight times the surrogate's bounds, and the
     single cut at the investment equals the lower bound (slope @ u - rhs = pWeight sum L)."""

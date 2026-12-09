@@ -205,21 +205,89 @@ class BlockPipeline:
         return {**rep, **out, "r": r, "cost": block_cost(out["U"], out["lam"], r)}
 
 
-def pipeline_bound(system, recovery, res, D, apmax, u):
-    """Cut of a pipeline result `res` (numpy D [K, B, N], apmax [K, B, G], u [K, G]): the better per block of
-    (i) the hourly equilibrium prices of the repaired flows (flowfirst.dual.DualRecovery) and (ii) the node
-    prices with the LP's ramp multipliers, each raised by ramp_ascent. Returns L [K], slopes [K, G], and the
-    share of blocks that took the node prices."""
+CUT_PRICES = ("both", "dispatch")
+STEP_PRICES = ("upper", "matched")
+
+
+def match_step_prices(system, lam, lo, hi, f, sweeps=3):
+    """Prices inside each node's interval [lo, hi] that shrink the line term of the bound (numpy [K, B, N]).
+
+    Every price in [lo, hi] is an optimal dual of that node's own problem at the fixed flows, so the node part of
+    the bound is the same for all of them and only the line term
+        sum_l (dl)^+ (F_exp - f) + (-dl)^+ (f + F_imp),   dl = lam_to - lam_from,
+    changes. Coordinate steps over the nodes, every hour at once: each node tries lo, hi and every neighbour's
+    current price clipped into its own interval, and keeps the one with the smallest line term on its own lines.
+    A node with lo == hi (inside a unit's range, or priced by the node LP) cannot move. Each step can only
+    shrink the line term, so the bound can only rise.
+    """
+    lam = np.clip(lam, lo, hi)
+    fr, to = np.asarray(system.fr), np.asarray(system.to)
+    room_exp, room_imp = system.f_ub - f, f - system.f_lb                     # [K, B, L]
+    lines_at = [np.flatnonzero((fr == n) | (to == n)) for n in range(lam.shape[2])]
+    for _ in range(sweeps):
+        for n, ls in enumerate(lines_at):
+            if not len(ls) or np.all(lo[:, :, n] == hi[:, :, n]):
+                continue
+            other = np.where(fr[ls] == n, to[ls], fr[ls])
+            cands = [lo[:, :, n], hi[:, :, n]] + [np.clip(lam[:, :, m], lo[:, :, n], hi[:, :, n]) for m in other]
+            best, best_cost = lam[:, :, n], None
+            for c in [lam[:, :, n]] + cands:
+                lam_to = np.where(to[ls] == n, c[:, :, None], lam[:, :, to[ls]])
+                lam_fr = np.where(fr[ls] == n, c[:, :, None], lam[:, :, fr[ls]])
+                dl = lam_to - lam_fr
+                cost = (np.maximum(dl, 0) * room_exp[:, :, ls] + np.maximum(-dl, 0) * room_imp[:, :, ls]).sum(axis=2)
+                if best_cost is None:
+                    best, best_cost = c, cost
+                else:
+                    better = cost < best_cost - 1e-12
+                    best, best_cost = np.where(better, c, best), np.where(better, cost, best_cost)
+            lam[:, :, n] = best
+    return lam
+
+
+def pipeline_bound(system, recovery, res, D, apmax, u, prices="both", step_price="upper"):
+    """Cut of a pipeline result `res` (numpy D [K, B, N], apmax [K, B, G], u [K, G]). Returns L [K],
+    slopes [K, G], and the share of blocks whose cut took the dispatch's prices.
+
+    prices="both" (default): the better per block of (i) the hourly equilibrium prices of the repaired flows
+    (flowfirst.dual.DualRecovery) and (ii) the dispatch's node prices with the node LP's ramp multipliers, each
+    raised by ramp_ascent.
+
+    prices="dispatch": (ii) alone, without ramp_ascent. For these prices it cannot raise the bound: on fill nodes
+    nu = 0 is optimal for the node's own problem, and on node-LP nodes the LP's nu is the best for its lambda, and a
+    unit's nu enters the block's bound only through the same generator and ramp terms as in its node's problem.
+
+    step_price: how a node priced by the merit-order fill whose residual sits exactly on a step (a unit just full)
+    picks its price, which can be anything in [lo, hi]. "upper" (default) keeps the dispatch's price, the cost of
+    the first unit not yet full. "matched" chooses inside [lo, hi] to shrink the line term (match_step_prices);
+    the polish leaves flows on such steps, where "upper" can put VOLL next to a line with room.
+    """
+    if prices not in CUT_PRICES:
+        raise ValueError(f"prices must be one of {CUT_PRICES}, got {prices!r}")
+    if step_price not in STEP_PRICES:
+        raise ValueError(f"step_price must be one of {STEP_PRICES}, got {step_price!r}")
     K, B, N = D.shape
     G = apmax.shape[2]
     f2 = res["f2"].detach()
-    X = torch.cat([torch.as_tensor(D, dtype=f2.dtype, device=f2.device).reshape(K * B, N),
-                   torch.as_tensor(apmax * u[:, None, :], dtype=f2.dtype, device=f2.device).reshape(K * B, G)], dim=1)
+    cap = torch.as_tensor(apmax * u[:, None, :], dtype=f2.dtype, device=f2.device)
+    Dt = torch.as_tensor(D, dtype=f2.dtype, device=f2.device)
+    lam_d = res["lam"].cpu().numpy()
+    nu_up, nu_dn = res["nu_up"].cpu().numpy(), res["nu_dn"].cpu().numpy()
+    if step_price == "matched":
+        r = (Dt - res["imp2"].detach()).clamp(min=0.0)                  # the residual NodeDispatch priced
+        lo, hi = recovery.fill.price_interval(r.reshape(K * B, N), cap.reshape(K * B, G))
+        lo, hi = lo.cpu().numpy().reshape(K, B, N), hi.cpu().numpy().reshape(K, B, N)
+        on_lp = res["lp"].cpu().numpy()[:, None, :]                      # node-blocks priced by the node LP stay
+        lo, hi = np.where(on_lp, lam_d, lo), np.where(on_lp, lam_d, hi)
+        lam_d = match_step_prices(system, lam_d, lo, hi, f2.cpu().numpy())
+    if prices == "dispatch":
+        L, slopes = system.dual_bound(lam_d, nu_up, nu_dn, D, apmax, u)
+        return L, slopes, 1.0
+    X = torch.cat([Dt.reshape(K * B, N), cap.reshape(K * B, G)], dim=1)
     lam_h = recovery.prices(X, f2.reshape(K * B, -1)).detach().cpu().numpy().reshape(K, B, N)
     zero = np.zeros((K, B - 1, G))
     cands = []
-    for lam, nu_u, nu_d in ((lam_h, zero, zero), (res["lam"].cpu().numpy(), res["nu_up"].cpu().numpy(),
-                                                  res["nu_dn"].cpu().numpy())):
+    for lam, nu_u, nu_d in ((lam_h, zero, zero), (lam_d, nu_up, nu_dn)):
         nu_u, nu_d = system.ramp_ascent(lam, nu_u.copy(), nu_d.copy(), apmax, u)
         cands.append(system.dual_bound(lam, nu_u, nu_d, D, apmax, u))
     pick = cands[1][0] > cands[0][0]
