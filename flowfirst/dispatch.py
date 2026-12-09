@@ -132,6 +132,18 @@ class NodeDispatch:
                                   self.gurobi_env)
         return self._lps[n]
 
+    def prebuild(self):
+        """Build the node LP of every node that has a traditional unit (only those can break a ramp limit) and
+        solve it once with zero right-hand sides. The first solve of a MatrixLP goes through Pyomo, which
+        translates the model into the solver; later solves only write right-hand sides. Doing it here keeps
+        that one-off cost out of the Benders iterations. Returns the number of node LPs built."""
+        B = self.B
+        for n, pos in enumerate(self.trad_pos):
+            if len(pos):
+                self.node_lp(n).solve(np.zeros((1, B, len(self.gens_at[n]))), np.zeros((1, B)),
+                                      np.zeros((1, len(pos))), np.zeros((1, B)))
+        return len(self._lps)
+
     def screen(self, r, cap, rho):
         """Merit-order fill per hour, its prices, and the node-blocks [K, N] where it breaks a ramp limit."""
         K, B, N = r.shape

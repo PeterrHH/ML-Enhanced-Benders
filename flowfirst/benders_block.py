@@ -71,13 +71,14 @@ class BlockSurrogate:
         polish_sweeps: hourly line-polish sweeps between the network and the repair (0: the Section 13 pipeline).
         price_tol: congestion tolerance of the hourly price recovery, one of the cut's two price sets.
         device: where the tensor stages run ("cpu" or "cuda"); see the module docstring.
+        warm_up: do the one-off setup (node LP builds, device initialization) now; see `warm_up`.
 
     Fails if the run was trained for another block length, other ramp-limited technologies, or another system
     (costs, VOLL, line limits, topology), or if `data` and `gep` disagree on the system.
     """
 
     def __init__(self, run_dir, data, gep, weights="model_best.pt", solver="gurobi", gurobi_env=None,
-                 net_dtype=torch.float64, polish_sweeps=0, price_tol=1e-2, copies=64, device="cpu"):
+                 net_dtype=torch.float64, polish_sweeps=0, price_tol=1e-2, copies=64, device="cpu", warm_up=True):
         a = json.load(open(Path(run_dir) / "args.json"))
         B = int(gep.ramp_block_hours_)
         if int(a["block_hours"]) != B:
@@ -106,6 +107,18 @@ class BlockSurrogate:
         self.recovery = DualRecovery(grid, tol=price_tol)
         self.polish, self.polish_sweeps = Polish(grid), int(polish_sweeps)
         self.name, self.weights, self.net_dtype, self.B = Path(run_dir).name, weights, net_dtype, B
+        self.warm_up_time, self.warm_up_node_lps = (self.warm_up() if warm_up else (0.0, 0))
+
+    def warm_up(self, K=64):
+        """One-off setup, done here so the Benders timer never sees it: build and first-solve every node LP
+        (NodeDispatch.prebuild), then run the whole pipeline once on made-up blocks so the device is initialized
+        (on a GPU: the CUDA context, library handles and kernels) before the first iteration. The made-up
+        blocks only need the right shapes; their result is thrown away. Returns (seconds, node LPs built)."""
+        t0 = time.perf_counter()
+        n_lp = self.pipe.dispatch.prebuild()
+        N, G = np.asarray(self.system.M).shape
+        self(np.full((K, self.B, N), 50.0), np.full((K, self.B, G), 100.0), np.ones((K, G)))
+        return time.perf_counter() - t0, n_lp
 
     def _check_same_system(self, data):
         """The repair and dispatch read `data`, the cut reads `gep`: they must describe one system."""

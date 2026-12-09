@@ -2601,6 +2601,10 @@ if __name__ == "__main__":
                           f"toward the best upper bound"
                           + ("; audit on (exact solves alongside, not timed)" if benders_args.get("surrogate_audit") else ""),
                           flush=True)
+                    #! One-off setup, done before any Benders timer starts (BlockSurrogate.warm_up).
+                    print(f"[block surrogate] warm-up {block_surrogate.warm_up_time:.2f}s "
+                          f"({block_surrogate.warm_up_node_lps} node LPs built; device initialized), not timed",
+                          flush=True)
                 elif use_flowfirst:
                     from flowfirst.dual import load_flowfirst_pair
 
@@ -2717,6 +2721,8 @@ if __name__ == "__main__":
                     "surrogate_net_dtype": str(block_surrogate.net_dtype).split(".")[-1],
                     "surrogate_polish_sweeps": block_surrogate.polish_sweeps,
                     "surrogate_ub": solver_kwargs["surrogate_ub"],
+                    #! Paid once when the surrogate is built, outside wall_time and total_time.
+                    "surrogate_warm_up_time": block_surrogate.warm_up_time,
                 }
                 for repeat in range(1):
                     for sample in sample_ids:
