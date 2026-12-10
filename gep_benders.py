@@ -2186,10 +2186,11 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--cut-prices", "--cut_prices",
-        dest="cut_prices", choices=["both", "dispatch"], default=None,
+        dest="cut_prices", choices=["both", "dispatch", "equilibrium"], default=None,
         help="Prices the block surrogate builds its cuts from. 'both' (default): the better per block of the "
              "repaired flows' hourly prices and the dispatch's prices. 'dispatch': the dispatch's prices alone "
-             "(merit-order fill, node LP duals). Benders_args.cut_prices.",
+             "(merit-order fill, node LP duals). 'equilibrium': the repaired flows' hourly prices alone "
+             "(flowfirst.dual.DualRecovery), with the ramp-multiplier step. Benders_args.cut_prices.",
     )
     parser.add_argument(
         "--step-price", "--step_price",

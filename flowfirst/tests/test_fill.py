@@ -101,3 +101,22 @@ def test_price_regimes(data, fill):
     lo, hi = fill.price_interval(r, cap)
     assert (lo[pos] == fill.cost[cheapest].expand(B, -1)[pos]).all()
     assert (hi[pos] > lo[pos]).all()
+
+
+def test_kink_survives_rounding(data, fill):
+    """A residual a rounding error past a breakpoint (as the polish produces) keeps the whole interval with rtol."""
+    D, cap = split_X(data)
+    cap = cap.to(torch.float64)
+    node_cap = cap @ data.node_to_gen_mask.T.to(torch.float64)
+    cheapest = torch.zeros(data.num_n, dtype=torch.long)
+    for i in range(data.num_n):
+        gens = torch.nonzero(data.node_to_gen_mask[i]).flatten()
+        cheapest[i] = gens[torch.argmin(fill.cost[gens])]
+    r0 = cap[:, cheapest]
+    pos = (r0 > 1.0) & (r0 < node_cap - 1.0)
+    for r in (r0 * (1 + 1e-13), r0 * (1 - 1e-13)):
+        lo, hi = fill.price_interval(r, cap)
+        assert ((lo == hi) | ~pos).all()                                  # strict comparisons collapse it
+        lo, hi = fill.price_interval(r, cap, rtol=1e-9)
+        assert (lo[pos] == fill.cost[cheapest].expand_as(lo)[pos]).all()
+        assert (hi[pos] > lo[pos]).all()

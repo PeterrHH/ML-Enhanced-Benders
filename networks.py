@@ -1321,25 +1321,31 @@ class MeritOrderFill:
         return p, e, self.cost_fn(p, e)
 
     # ---- explicit prices --------------------------------------------------
-    def price_interval(self, r, cap):
+    def price_interval(self, r, cap, rtol=0.0):
         """Left and right derivative of the node cost in r, shape [B, N] each.
 
         They coincide except at a kink, where r sits exactly on a capacity
         breakpoint. Lo is the price just below r, hi the price just above.
+        rtol > 0 treats r within rtol * (1 + |r|) of a breakpoint as on it.
         """
         r_g = r @ self.node_to_gen
         before = cap @ self.precedes_same_node.T
         after = before + cap
-        lo_mask = (before < r_g) & (r_g <= after)        # unique generator per node, or none
-        hi_mask = (before <= r_g) & (r_g < after)
+        #! Flows that put a node exactly on a breakpoint (the line polish does this by design) give an r that
+        #! differs from the cumulative capacity by rounding only. Strict comparisons then call it just above or just
+        #! below, and the interval collapses to one end. Callers that need the whole interval pass rtol.
+        tol = rtol * (1.0 + r_g.abs())
+        lo_mask = (before < r_g - tol) & (r_g <= after + tol)        # unique generator per node, or none
+        hi_mask = (before <= r_g + tol) & (r_g < after - tol)
         cost = self.cost[None, :].expand_as(r_g)
         lo_g = torch.where(lo_mask, cost, torch.zeros_like(cost)) @ self.node_to_gen.T
         hi_g = torch.where(hi_mask, cost, torch.zeros_like(cost)) @ self.node_to_gen.T
         has_lo = (lo_mask.to(cost.dtype) @ self.node_to_gen.T) > 0
         has_hi = (hi_mask.to(cost.dtype) @ self.node_to_gen.T) > 0
         voll = torch.full_like(r, self.voll)
-        lo = torch.where(has_lo, lo_g, torch.where(r <= 0, -voll, voll))
-        hi = torch.where(has_hi, hi_g, torch.where(r < 0, -voll, voll))
+        tn = rtol * (1.0 + r.abs())
+        lo = torch.where(has_lo, lo_g, torch.where(r <= tn, -voll, voll))
+        hi = torch.where(has_hi, hi_g, torch.where(r < -tn, -voll, voll))
         return lo, hi
 
     def flow_gradient(self, lam):

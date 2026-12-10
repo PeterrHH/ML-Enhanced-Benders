@@ -71,7 +71,9 @@ class BlockSurrogate:
         polish_sweeps: hourly line-polish sweeps between the network and the repair (0: the Section 13 pipeline).
         price_tol: congestion tolerance of the hourly price recovery, one of the cut's two price sets.
         cut_prices: "both" (default) keeps the better of the two price sets per block; "dispatch" builds the cut
-            from the dispatch's prices alone (merit-order fill, node LP duals). See flowfirst.dispatch.pipeline_bound.
+            from the dispatch's prices alone (merit-order fill, node LP duals); "equilibrium" from the repaired flows'
+            hourly prices alone (flowfirst.dual.DualRecovery) with the ramp-multiplier step. See
+            flowfirst.dispatch.pipeline_bound.
         step_price: "upper" (default) or "matched": the price of a fill node whose residual sits on a merit-order
             step. "matched" is meant for use with the polish, which leaves flows on such steps.
         device: where the tensor stages run ("cpu" or "cuda"); see the module docstring.

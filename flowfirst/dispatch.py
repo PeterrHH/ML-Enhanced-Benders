@@ -205,8 +205,9 @@ class BlockPipeline:
         return {**rep, **out, "r": r, "cost": block_cost(out["U"], out["lam"], r)}
 
 
-CUT_PRICES = ("both", "dispatch")
+CUT_PRICES = ("both", "dispatch", "equilibrium")
 STEP_PRICES = ("upper", "matched")
+STEP_RTOL = 1e-9          # a residual this close (relative) to a merit-order step counts as on it
 
 
 def match_step_prices(system, lam, lo, hi, f, sweeps=3):
@@ -253,6 +254,8 @@ def pipeline_bound(system, recovery, res, D, apmax, u, prices="both", step_price
     (flowfirst.dual.DualRecovery) and (ii) the dispatch's node prices with the node LP's ramp multipliers, each
     raised by ramp_ascent.
 
+    prices="equilibrium": (i) alone, raised by ramp_ascent, as it enters "both" (the dispatch's prices are not used).
+
     prices="dispatch": (ii) alone, without ramp_ascent. For these prices it cannot raise the bound: on fill nodes
     nu = 0 is optimal for the node's own problem, and on node-LP nodes the LP's nu is the best for its lambda, and a
     unit's nu enters the block's bound only through the same generator and ramp terms as in its node's problem.
@@ -273,9 +276,9 @@ def pipeline_bound(system, recovery, res, D, apmax, u, prices="both", step_price
     Dt = torch.as_tensor(D, dtype=f2.dtype, device=f2.device)
     lam_d = res["lam"].cpu().numpy()
     nu_up, nu_dn = res["nu_up"].cpu().numpy(), res["nu_dn"].cpu().numpy()
-    if step_price == "matched":
+    if step_price == "matched" and prices != "equilibrium":
         r = (Dt - res["imp2"].detach()).clamp(min=0.0)                  # the residual NodeDispatch priced
-        lo, hi = recovery.fill.price_interval(r.reshape(K * B, N), cap.reshape(K * B, G))
+        lo, hi = recovery.fill.price_interval(r.reshape(K * B, N), cap.reshape(K * B, G), rtol=STEP_RTOL)
         lo, hi = lo.cpu().numpy().reshape(K, B, N), hi.cpu().numpy().reshape(K, B, N)
         on_lp = res["lp"].cpu().numpy()[:, None, :]                      # node-blocks priced by the node LP stay
         lo, hi = np.where(on_lp, lam_d, lo), np.where(on_lp, lam_d, hi)
@@ -286,6 +289,10 @@ def pipeline_bound(system, recovery, res, D, apmax, u, prices="both", step_price
     X = torch.cat([Dt.reshape(K * B, N), cap.reshape(K * B, G)], dim=1)
     lam_h = recovery.prices(X, f2.reshape(K * B, -1)).detach().cpu().numpy().reshape(K, B, N)
     zero = np.zeros((K, B - 1, G))
+    if prices == "equilibrium":
+        nu_u, nu_d = system.ramp_ascent(lam_h, zero.copy(), zero.copy(), apmax, u)
+        L, slopes = system.dual_bound(lam_h, nu_u, nu_d, D, apmax, u)
+        return L, slopes, 0.0
     cands = []
     for lam, nu_u, nu_d in ((lam_h, zero, zero), (lam_d, nu_up, nu_dn)):
         nu_u, nu_d = system.ramp_ascent(lam, nu_u.copy(), nu_d.copy(), apmax, u)

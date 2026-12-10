@@ -147,6 +147,27 @@ def test_ramp_step_cannot_raise_the_dispatch_bound(setting):
         assert np.allclose(L, L_asc, rtol=1e-9, atol=1e-7)
 
 
+def test_equilibrium_price_cuts_are_valid_and_not_above_both(setting):
+    """With the hourly equilibrium prices alone, L <= Q* on every block, each cut stays below Q* at the other
+    investments, and L never exceeds the default (which keeps the better of these and the dispatch's prices)."""
+    from flowfirst.benders_block import BlockSurrogate
+    from flowfirst.block import sample_blocks
+    s = setting["struct"]
+    eq = BlockSurrogate(RUN, setting["ed"], setting["gep"], cut_prices="equilibrium", warm_up=False)
+    both = setting["plain"]
+    plans = investments(np.random.default_rng(3), n=3)
+    exact = {tuple(u): eq.system.exact(*sample_blocks(s, u))["Q"] for u in plans}
+    for u in plans:
+        D, ap, uk = sample_blocks(s, u)
+        out, ref = eq(D, ap, uk), both(D, ap, uk)
+        Q = exact[tuple(u)]
+        assert (out["L"] <= Q + 1e-7 * np.maximum(1.0, Q)).all() and out["stats"]["node_price_share"] == 0.0
+        assert (out["L"] <= ref["L"] + 1e-9 * np.maximum(1.0, np.abs(ref["L"]))).all()
+        for v in plans:
+            cut = out["L"] + (out["slopes"] * (v - u)[None, :]).sum(axis=1)
+            assert (cut <= exact[tuple(v)] + 1e-7 * np.maximum(1.0, exact[tuple(v)])).all()
+
+
 def test_bad_cut_options_are_refused(setting):
     from flowfirst.benders_block import BlockSurrogate
     with pytest.raises(ValueError, match="cut_prices"):
