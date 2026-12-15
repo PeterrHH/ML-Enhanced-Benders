@@ -25,6 +25,10 @@ Run from the repo root:
   venv/bin/python3 -m flowfirst.train_block --tag e100
   venv/bin/python3 -m flowfirst.train_block --lagrangian --tag e100
 Writes flowfirst/runs/flowfirst-time-expanded-{repair,repair-lagr}[-tag]/ with the same files as flowfirst/train.py.
+
+--repeat N trains N times on the same data with seeds --seed, --seed+1, ... (starting weights and batch order) to
+show the result is not one lucky run. The run folder then holds one complete run per repeat, repeat-<i>/ (seed --seed+i), each loadable
+on its own like a single run, and a summary.json with the mean, std, min and max of the validation gap over the seeds.
 """
 import argparse
 import copy
@@ -98,6 +102,9 @@ def main():
     ap.add_argument("--eval-every", type=int, default=1)
     ap.add_argument("--log-every", type=int, default=10)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--repeat", type=int, default=1,
+                    help="train this many times with seeds --seed, --seed+1, ...; above 1 each run is a subfolder "
+                         "repeat-<i> (seed --seed+i) of one run folder, whose summary.json has the mean and spread over the seeds")
     ap.add_argument("--tag", default="")
     ap.add_argument("--runs-dir", default=None)
     ap.add_argument("--wandb", action="store_true")
@@ -137,6 +144,48 @@ def main():
         if init_args["gnn_hidden"] != cli.gnn_hidden or init_args["gnn_rounds"] != cli.gnn_rounds:
             raise SystemExit("--gnn-hidden / --gnn-rounds must match the --init-from run")
 
+    if cli.repeat < 1:
+        raise SystemExit("--repeat must be at least 1")
+    root = Path(cli.runs_dir or RUNS_DIR)
+    if cli.repeat == 1:
+        runs = [(cli.seed, make_run_dir(root, f"{VARIANT}-{version}", cli.tag))]
+    else:
+        parent = make_run_dir(root, f"{VARIANT}-{version}", cli.tag)
+        runs = [(cli.seed + i, parent / f"repeat-{i}") for i in range(cli.repeat)]
+        for _, d in runs:
+            d.mkdir()
+        cli.wandb_group = cli.wandb_group or parent.name         # the repeats side by side in W&B
+
+    base_stdout, summaries = sys.stdout, []
+    for seed, run_dir in runs:
+        run_cli = copy.copy(cli)
+        run_cli.seed = seed
+        try:
+            summaries.append(train_one(run_cli, args, ds, B, version, init_args, X_train, X_valid, valid, Q, bi,
+                                       n_train, run_dir))
+        finally:
+            if sys.stdout is not base_stdout:
+                sys.stdout.file.close()
+                sys.stdout = base_stdout
+    if len(runs) > 1:
+        write_repeat_summary(parent, summaries)
+
+
+def write_repeat_summary(parent, summaries):
+    """parent/summary.json: every seed's summary, and mean / std / min / max over the seeds of the gaps."""
+    out = {"n_runs": len(summaries), "runs": summaries}
+    for key in ("best_gap_total", "final_gap_total", "best_epoch"):
+        x = np.array([s[key] for s in summaries], dtype=float)
+        out[key] = {"mean": float(x.mean()), "std": float(x.std(ddof=1)), "min": float(x.min()), "max": float(x.max())}
+    with open(parent / "summary.json", "w") as fh:
+        json.dump(out, fh, indent=2)
+    b = out["best_gap_total"]
+    print(f"{len(summaries)} seeds: best val gap total {b['mean']:.5f} +- {b['std']:.5f} "
+          f"(min {b['min']:.5f}, max {b['max']:.5f}); saved in {parent}")
+
+
+def train_one(cli, args, ds, B, version, init_args, X_train, X_valid, valid, Q, bi, n_train, run_dir):
+    """One training run with seed cli.seed, written to run_dir. Returns its summary (summary.json)."""
     torch.manual_seed(cli.seed)
     net = build_time_expanded({k: getattr(cli, k) for k in GNN_KEYS}, ds, ds, X_train)
     if init_args:
@@ -173,7 +222,6 @@ def main():
                 "val/node_lp_share": float(res["lp"].double().mean()),
                 "val/v_ramp": float(res["v_ramp"].mean())}
 
-    run_dir = make_run_dir(Path(cli.runs_dir or RUNS_DIR), f"{VARIANT}-{version}", cli.tag)
     sys.stdout = Tee(run_dir / "train.log")
     print("command:", " ".join(sys.argv))
     writer = SummaryWriter(log_dir=str(run_dir))
@@ -265,6 +313,7 @@ def main():
         wandb_run.finish()
     print(f"final val gap total {final['val/gap_total']:.5f} at epoch {final['epoch']}; best "
           f"{best['val/gap_total']:.5f} at epoch {best['epoch']} (model_best.pt); saved in {run_dir}")
+    return {"seed": cli.seed, "run_dir": str(run_dir), **summary}
 
 
 if __name__ == "__main__":
