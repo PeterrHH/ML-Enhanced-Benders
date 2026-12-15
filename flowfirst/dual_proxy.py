@@ -229,7 +229,7 @@ def features_from(net, res, D, tol=1e-2):
 
 
 @torch.no_grad()
-def flow_features(net, pipe, X, chunk=4096):
+def flow_features(net, pipe, X, chunk=1024):
     """features_from on block rows X, running the frozen run's pipeline `pipe` (a flowfirst.dispatch.BlockPipeline
     for the run's data) in chunks of `chunk` blocks."""
     out = []

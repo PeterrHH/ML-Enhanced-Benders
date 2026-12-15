@@ -174,18 +174,26 @@ def make_pipe(cli, ds):
     return BlockPipeline(grid, ramp_frac(ds), ds.ramp_block_hours_, solver=cli.solver, copies=cli.copies), grid
 
 
-def reference(cli, ds, net, system, X, sel):
+def reference(cli, ds, net, system, X, sel, chunk=1024):
     """The frozen run's pipeline on blocks `sel` (numpy bool): U [K], the bound L [K] of each rebuilt dual, and the
-    flow features [K, B, N, 2] (dual_proxy.features_from)."""
+    flow features [K, B, N, 2] (dual_proxy.features_from). Runs in chunks of `chunk` blocks so large grids fit."""
     bi = ds.block_info
     pipe, grid = make_pipe(cli, ds)
-    with torch.no_grad():
-        D_t, cap_t, rho_t = net.split(X)
-        res = pipe(net(X)[0], D_t, cap_t, rho_t)
-    D, apmax, u = bi["D"][sel], bi["apmax"][sel], bi["u"][sel]
     recovery = DualRecovery(grid, tol=1e-2)
-    L = {p: pipeline_bound(system, recovery, res, D, apmax, u, prices=p)[0] for p in REF_PRICES}
-    return res["U"].cpu().numpy(), L, features_from(net, res, D_t)
+    idx = np.flatnonzero(sel)
+    U, L, feats = [], {p: [] for p in REF_PRICES}, []
+    for i in range(0, len(idx), chunk):
+        x, rows = X[i:i + chunk], idx[i:i + chunk]
+        with torch.no_grad():
+            D_t, cap_t, rho_t = net.split(x)
+            res = pipe(net(x)[0], D_t, cap_t, rho_t)
+        D, apmax, u = bi["D"][rows], bi["apmax"][rows], bi["u"][rows]
+        for p in REF_PRICES:
+            L[p].append(pipeline_bound(system, recovery, res, D, apmax, u, prices=p)[0])
+        U.append(res["U"].cpu().numpy())
+        feats.append(features_from(net, res, D_t))
+        del res
+    return np.concatenate(U), {p: np.concatenate(v) for p, v in L.items()}, torch.cat(feats)
 
 
 def train_one(cli, args, ds, run_dir):

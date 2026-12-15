@@ -99,6 +99,8 @@ def main():
                     help="auto: cuda when present, else cpu. cuda fails if there is no GPU.")
     ap.add_argument("--solver", default="gurobi", help="LP solver of the node LPs")
     ap.add_argument("--copies", type=int, default=64, help="node-blocks per node-LP solve")
+    ap.add_argument("--eval-batch-size", type=int, default=1024,
+                    help="blocks per validation pass (validation runs in chunks so large grids fit on the GPU)")
     ap.add_argument("--eval-every", type=int, default=1)
     ap.add_argument("--log-every", type=int, default=10)
     ap.add_argument("--seed", type=int, default=0)
@@ -206,8 +208,14 @@ def train_one(cli, args, ds, B, version, init_args, X_train, X_valid, valid, Q, 
 
     def validate():
         net.eval()
+        keys, parts = ("U", "beta", "k", "lp", "v_ramp"), []
         with torch.no_grad():
-            res = pipe(net(X_valid)[0], *net.split(X_valid))
+            for i in range(0, X_valid.shape[0], cli.eval_batch_size):
+                xb = X_valid[i:i + cli.eval_batch_size]
+                out = pipe(net(xb)[0], *net.split(xb))
+                parts.append({key: out[key] for key in keys})
+                del out
+        res = {key: torch.cat([p[key] for p in parts]) for key in keys}
         U = res["U"].cpu().numpy()
         total = lambda x, m: float(((x - Q_v)[m]).sum() / np.abs(Q_v[m]).sum())
         every = np.ones_like(bind_v)
