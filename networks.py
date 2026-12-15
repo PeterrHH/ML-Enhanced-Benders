@@ -1530,6 +1530,24 @@ class TimeExpandedGNN(nn.Module):
     def forward(self, X):
         """Returns f [K, B, L] (line flows after the sigmoid into the limits) and f_raw [K, B, L]
         (the readout before it)."""
+        return self.flows(self.states(X), X.dtype)
+
+    def flows(self, states, dtype=None):
+        """The flow readout on states = self.states(X): (f, f_raw) as forward returns them. Lets a caller that also
+        needs the states (flowfirst/dual_proxy.py) run the message passing once."""
+        hn = self.hourly
+        h, e = states[0], states[1]
+        hf, ht = h[:, hn.from_idx], h[:, hn.to_idx]
+        f_raw = hn.readout(torch.cat([e, hf, ht], dim=-1)).squeeze(-1)
+        if hn.antisym:
+            f_raw = f_raw - hn.readout(torch.cat([e, ht, hf], dim=-1)).squeeze(-1)
+        f = hn.f_lb + (hn.f_ub - hn.f_lb) * torch.sigmoid(f_raw.to(dtype or h.dtype))
+        return f.reshape(-1, self.B, f.shape[-1]), f_raw.reshape(-1, self.B, f_raw.shape[-1])
+
+    def states(self, X):
+        """The hidden states after the last round: node vertices h [K*B, N, H], line edges e [K*B, L, H]
+        (hour-major: row k*B + t), technology vertices g [K, B, S, H] and ramp edges r [K, B-1, S, H]
+        (edge t-1 -> t). The flow readout reads h and e; the dual readouts (flowfirst/dual_proxy.py) read all four."""
         hn, B = self.hourly, self.B
         D, cap, rho = self.split(X)
         K, S = D.shape[0], len(self.slow)
@@ -1561,12 +1579,7 @@ class TimeExpandedGNN(nn.Module):
             agg_in = torch.einsum("nl,blh->bnh", hn.A_in, e)
             agg_out = torch.einsum("nl,blh->bnh", hn.A_out, e)
             h = h + node_upd(torch.cat([h, agg_in, agg_out], dim=-1)) + self.tech_to_node[i](g_node)
-        hf, ht = h[:, hn.from_idx], h[:, hn.to_idx]
-        f_raw = hn.readout(torch.cat([e, hf, ht], dim=-1)).squeeze(-1)
-        if hn.antisym:
-            f_raw = f_raw - hn.readout(torch.cat([e, ht, hf], dim=-1)).squeeze(-1)
-        f = hn.f_lb + (hn.f_ub - hn.f_lb) * torch.sigmoid(f_raw.to(X.dtype))
-        return f.reshape(K, B, -1), f_raw.reshape(K, B, -1)
+        return h, e, g, r
 
 
 def load(args, data, save_dir):
