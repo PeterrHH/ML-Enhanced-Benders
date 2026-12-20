@@ -246,7 +246,8 @@ def match_step_prices(system, lam, lo, hi, f, sweeps=3):
     return lam
 
 
-def pipeline_bound(system, recovery, res, D, apmax, u, prices="both", step_price="upper"):
+def pipeline_bound(system, recovery, res, D, apmax, u, prices="both", step_price="upper", price_sweeps=3,
+                   ramp_sweeps=3):
     """Cut of a pipeline result `res` (numpy D [K, B, N], apmax [K, B, G], u [K, G]). Returns L [K],
     slopes [K, G], and the share of blocks whose cut took the dispatch's prices.
 
@@ -264,6 +265,9 @@ def pipeline_bound(system, recovery, res, D, apmax, u, prices="both", step_price
     picks its price, which can be anything in [lo, hi]. "upper" (default) keeps the dispatch's price, the cost of
     the first unit not yet full. "matched" chooses inside [lo, hi] to shrink the line term (match_step_prices);
     the polish leaves flows on such steps, where "upper" can put VOLL next to a line with room.
+
+    price_sweeps: sweeps of DualRecovery.node_ascent over the nodes (0: the region prices as they come).
+    ramp_sweeps: sweeps of BlockSystem.ramp_ascent over the ramp edges (0: the starting multipliers as they come).
     """
     if prices not in CUT_PRICES:
         raise ValueError(f"prices must be one of {CUT_PRICES}, got {prices!r}")
@@ -287,15 +291,15 @@ def pipeline_bound(system, recovery, res, D, apmax, u, prices="both", step_price
         L, slopes = system.dual_bound(lam_d, nu_up, nu_dn, D, apmax, u)
         return L, slopes, 1.0
     X = torch.cat([Dt.reshape(K * B, N), cap.reshape(K * B, G)], dim=1)
-    lam_h = recovery.prices(X, f2.reshape(K * B, -1)).detach().cpu().numpy().reshape(K, B, N)
+    lam_h = recovery.prices(X, f2.reshape(K * B, -1), price_sweeps).detach().cpu().numpy().reshape(K, B, N)
     zero = np.zeros((K, B - 1, G))
     if prices == "equilibrium":
-        nu_u, nu_d = system.ramp_ascent(lam_h, zero.copy(), zero.copy(), apmax, u)
+        nu_u, nu_d = system.ramp_ascent(lam_h, zero.copy(), zero.copy(), apmax, u, ramp_sweeps)
         L, slopes = system.dual_bound(lam_h, nu_u, nu_d, D, apmax, u)
         return L, slopes, 0.0
     cands = []
     for lam, nu_u, nu_d in ((lam_h, zero, zero), (lam_d, nu_up, nu_dn)):
-        nu_u, nu_d = system.ramp_ascent(lam, nu_u.copy(), nu_d.copy(), apmax, u)
+        nu_u, nu_d = system.ramp_ascent(lam, nu_u.copy(), nu_d.copy(), apmax, u, ramp_sweeps)
         cands.append(system.dual_bound(lam, nu_u, nu_d, D, apmax, u))
     pick = cands[1][0] > cands[0][0]
     L = np.where(pick, cands[1][0], cands[0][0])
